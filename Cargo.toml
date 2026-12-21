@@ -1,0 +1,49 @@
+[package]
+name = "newzip"
+version = "0.9.0"
+edition = "2024"
+default-run = "newzip"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rayon = "1.12"
+tempfile = "3"
+walkdir = "2.5"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto", "bzip2", "lzma"] }
+eframe = { version = "0.33.3", optional = true, default-features = false, features = ["default_fonts", "glow", "x11"] }
+rfd = { version = "0.16", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+image = { version = "0.25.10", optional = true, default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
+tray-icon = { version = "0.21", optional = true, default-features = false }
+sha2 = { version = "0.10", optional = true }
+crc32fast = "1"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+zeroize = "1"
+projfs-rs = { version = "0.5", optional = true }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Diagnostics_ToolHelp"] }
+
+[features]
+default = []
+gui = ["dep:eframe", "dep:rfd", "dep:image", "dep:tray-icon", "dep:raw-window-handle", "dep:sha2"]
+game = ["dep:projfs-rs", "dep:windows-sys", "dep:sha2"]
+
+[[bin]]
+name = "newzip"
+path = "src/main.rs"
+
+[[bin]]
+name = "newzip-gui"
+path = "src/bin/newzip-gui.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "newzip-sfx"
+path = "src/bin/newzip-sfx.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "newzip-game"
+path = "src/bin/newzip-game.rs"
+required-features = ["game"]
+test = false

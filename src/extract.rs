@@ -1,0 +1,1520 @@
+//! Hardened archive extraction, verification and streaming reads.
+//!
+//! Every entry name passes the shared [`super::safe_path`] sanitiser before a
+//! single byte is written — including for the single-entry helpers
+//! [`read_zip`] and [`stream_zip`]. Archive-wide limits (entry count and total
+//! size) are checked in the preflight pass of [`extract_zip`] / [`test_zip`].
+//!
+//! Entry data is always streamed through EOF with bounded reads, so the stored
+//! CRC of every file is verified against its declared size and output can
+//! never exceed what the central directory promised.
+//!
+//! Encrypted entries are only opened when the caller supplied a password; the
+//! password is handed to `ZipArchive::by_index_decrypt` and never stored.
+
+use anyhow::{Context, Result, anyhow, bail};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, Write};
+use std::path::{Component, Path, PathBuf};
+use tempfile::{Builder, TempDir};
+use zip::ZipArchive;
+
+/// Maximum number of entries an archive may contain.
+const MAX_ENTRIES: usize = 1_000_000;
+/// Maximum combined uncompressed size of all file entries, in bytes (512 GiB).
+const MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024 * 1024;
+/// Upper bound for the requested parallelism.
+const MAX_JOBS: usize = 32;
+/// Buffer size used while streaming entry data.
+const READ_BUF: usize = 64 * 1024;
+/// Read-ahead buffer wrapped around the archive file handle (128 KiB), which
+/// keeps the central directory and entry headers off the per-read syscall path.
+const ARCHIVE_BUF: usize = 128 * 1024;
+/// Upper bound for the memory a single [`read_zip`] call allocates up front;
+/// the vector still grows only as fast as verified data arrives.
+const READ_PREALLOC: usize = 8 * 1024 * 1024;
+
+/// One validated file entry of the archive.
+struct PlannedFile {
+    /// Index in the central directory, used with `by_index*`.
+    index: usize,
+    /// Sanitised destination path, relative to the extraction root.
+    path: PathBuf,
+    /// Uncompressed size declared by the entry.
+    size: u64,
+    /// Whether the entry needs the caller's password to be decoded.
+    encrypted: bool,
+}
+
+/// The validated layout of an archive, produced before anything is written.
+struct Plan {
+    /// Paths of the explicit directory entries together with every implicit
+    /// parent of a file, sorted and deduplicated so each is created once.
+    dirs: Vec<PathBuf>,
+    /// Every file entry, in central-directory order.
+    files: Vec<PlannedFile>,
+    /// Explicit directory entries by central-directory index, so a GUI
+    /// selection can resolve a chosen directory index to the sanitised
+    /// relative path the preflight already validated, without parsing the
+    /// entry name a second time.
+    dir_entries: HashMap<usize, PathBuf>,
+}
+
+/// Entry kind tracked for collision detection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Dir,
+    File,
+}
+
+/// Opens `archive` as a zip archive with useful error context.
+///
+/// The file is wrapped in a [`BufReader`] with [`ARCHIVE_BUF`] capacity; it
+/// still implements [`Seek`](io::Seek), so the archive can jump around the
+/// central directory without a syscall per header field.
+fn open_archive(archive: &Path) -> Result<ZipArchive<BufReader<File>>> {
+    let file = File::open(archive).with_context(|| format!("opening {}", archive.display()))?;
+    let reader = BufReader::with_capacity(ARCHIVE_BUF, file);
+    ZipArchive::new(reader).with_context(|| format!("reading {}", archive.display()))
+}
+
+/// Validates every entry and returns the extraction plan.
+///
+/// All global checks happen here, before a single byte is written: the entry
+/// count and total size limits, duplicate or case-clashing names (including a
+/// directory colliding with a file), symbolic links, encrypted entries when no
+/// password was supplied, and names rejected by [`super::safe_path`]. Layouts
+/// in which a file would have to double as a parent directory of another entry
+/// are refused as well.
+fn preflight<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    archive: &Path,
+    password: Option<&str>,
+) -> Result<Plan> {
+    let count = zip.len();
+    if count > MAX_ENTRIES {
+        bail!(
+            "archive {} holds {count} entries, above the limit of {MAX_ENTRIES}",
+            archive.display()
+        );
+    }
+    if zip.has_duplicate_names() {
+        bail!(
+            "archive {} contains duplicate entry names",
+            archive.display()
+        );
+    }
+
+    let mut kinds: HashMap<String, Kind> = HashMap::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut dir_entries: HashMap<usize, PathBuf> = HashMap::new();
+    let mut files: Vec<PlannedFile> = Vec::new();
+    let mut total: u64 = 0;
+
+    for index in 0..count {
+        let entry = zip
+            .by_index_data(index)
+            .with_context(|| format!("reading entry {index} of {}", archive.display()))?;
+        let name = entry.name()?.into_owned();
+        let encrypted = entry.encrypted();
+        if encrypted && password.is_none() {
+            bail!(
+                "压缩包 {} 中的条目 {name:?} 已加密，必须提供密码才能解压或校验",
+                archive.display()
+            );
+        }
+        if entry.is_symlink() {
+            bail!(
+                "entry {name:?} in {} is a symbolic link, which is not supported",
+                archive.display()
+            );
+        }
+        if entry.is_dir() {
+            // Standard tar archives start with a "./" marker that names the
+            // destination root itself and therefore has no path of its own.
+            let marker = name.trim_end_matches(['/', '\\']);
+            if marker.is_empty() || marker == "." {
+                continue;
+            }
+            let size = entry.size();
+            if size > 0 {
+                bail!(
+                    "directory entry {name:?} in {} declares {size} bytes of data",
+                    archive.display()
+                );
+            }
+        }
+        let path = super::safe_path(&name).with_context(|| {
+            format!(
+                "rejecting unsafe entry name {name:?} in {}",
+                archive.display()
+            )
+        })?;
+        let key = path.to_string_lossy().to_lowercase();
+
+        if entry.is_dir() {
+            if kinds.insert(key, Kind::Dir).is_some() {
+                bail!(
+                    "archive {} has duplicate or case-clashing entry name {name:?}",
+                    archive.display()
+                );
+            }
+            dir_entries.insert(index, path.clone());
+            dirs.push(path);
+        } else {
+            let size = entry.size();
+            total = total.checked_add(size).ok_or_else(|| {
+                anyhow!("total uncompressed size of {} overflows", archive.display())
+            })?;
+            if total > MAX_TOTAL_SIZE {
+                bail!(
+                    "archive {} exceeds the {} GiB total size limit",
+                    archive.display(),
+                    MAX_TOTAL_SIZE / 1024 / 1024 / 1024
+                );
+            }
+            if kinds.insert(key, Kind::File).is_some() {
+                bail!(
+                    "archive {} has duplicate or case-clashing entry name {name:?}",
+                    archive.display()
+                );
+            }
+            files.push(PlannedFile {
+                index,
+                path,
+                size,
+                encrypted,
+            });
+        }
+    }
+
+    // Implicit parents of every file: directories that no entry names but
+    // that must exist. They are collected separately so the collision checks
+    // below still see only explicit directory entries; merging happens after
+    // validation, where repeats are expected and simply collapse.
+    let mut implicit: Vec<PathBuf> = Vec::new();
+    for file in &files {
+        let mut ancestor = file.path.parent();
+        while let Some(dir) = ancestor {
+            if !dir.as_os_str().is_empty() {
+                implicit.push(dir.to_path_buf());
+            }
+            ancestor = dir.parent();
+        }
+    }
+
+    // No entry may live underneath a path that is also a file.
+    for path in dirs.iter().chain(files.iter().map(|file| &file.path)) {
+        let mut ancestor = path.parent();
+        while let Some(dir) = ancestor {
+            if !dir.as_os_str().is_empty()
+                && kinds.get(&dir.to_string_lossy().to_lowercase()) == Some(&Kind::File)
+            {
+                bail!(
+                    "entry {} would require {} to be both a file and a directory",
+                    path.display(),
+                    dir.display()
+                );
+            }
+            ancestor = dir.parent();
+        }
+    }
+
+    // Merge only now: an implicit parent may repeat an explicit directory
+    // entry, so sorting and deduplicating afterwards avoids false conflicts.
+    dirs.extend(implicit);
+    dirs.sort_unstable();
+    dirs.dedup();
+
+    Ok(Plan {
+        dirs,
+        files,
+        dir_entries,
+    })
+}
+
+/// Validates a single entry before its data is touched.
+///
+/// The single-entry helpers bypass the archive-wide plan, so they repeat the
+/// per-entry checks: bounds, symlinks, directories, encryption without a
+/// password, the [`super::safe_path`] sanitiser and the size ceiling. Returns
+/// the stored name, its sanitised relative path, the declared size and whether
+/// the entry is encrypted.
+fn check_entry(
+    zip: &mut ZipArchive<BufReader<File>>,
+    archive: &Path,
+    index: usize,
+    password: Option<&str>,
+) -> Result<(String, PathBuf, u64, bool)> {
+    let count = zip.len();
+    if count > MAX_ENTRIES {
+        bail!(
+            "archive {} holds {count} entries, above the limit of {MAX_ENTRIES}",
+            archive.display()
+        );
+    }
+    if index >= count {
+        bail!(
+            "entry index {index} is out of range, {} holds {count} entries",
+            archive.display()
+        );
+    }
+    let entry = zip
+        .by_index_data(index)
+        .with_context(|| format!("reading entry {index} of {}", archive.display()))?;
+    let name = entry.name()?.into_owned();
+    let encrypted = entry.encrypted();
+    if encrypted && password.is_none() {
+        bail!(
+            "压缩包 {} 中的条目 {name:?} 已加密，必须提供密码才能读取",
+            archive.display()
+        );
+    }
+    if entry.is_symlink() {
+        bail!(
+            "entry {name:?} in {} is a symbolic link, which is not supported",
+            archive.display()
+        );
+    }
+    if entry.is_dir() {
+        bail!(
+            "entry {name:?} in {} is a directory, not a file",
+            archive.display()
+        );
+    }
+    let path = super::safe_path(&name).with_context(|| {
+        format!(
+            "rejecting unsafe entry name {name:?} in {}",
+            archive.display()
+        )
+    })?;
+    let size = entry.size();
+    if size > MAX_TOTAL_SIZE {
+        bail!(
+            "entry {name:?} in {} declares {size} bytes, above the {} GiB limit",
+            archive.display(),
+            MAX_TOTAL_SIZE / 1024 / 1024 / 1024
+        );
+    }
+    Ok((name, path, size, encrypted))
+}
+
+/// Opens the data stream of entry `index`, decrypting it when needed.
+///
+/// A password is only ever handed to the archive for encrypted entries, and an
+/// encrypted entry without a password is refused here as well, so no code path
+/// can decode a protected entry silently. Wrong passwords surface as an error
+/// mentioning the password, both for AES (verified on open) and ZipCrypto
+/// (verified when the stream is drained and the CRC is checked).
+fn open_entry<'a>(
+    zip: &'a mut ZipArchive<BufReader<File>>,
+    index: usize,
+    password: Option<&str>,
+    path: &Path,
+    encrypted: bool,
+) -> Result<Box<dyn Read + 'a>> {
+    if !encrypted {
+        let entry = zip
+            .by_index(index)
+            .with_context(|| format!("opening entry {}", path.display()))?;
+        return Ok(Box::new(entry));
+    }
+    let pw =
+        password.ok_or_else(|| anyhow!("条目 {} 已加密，未提供密码，拒绝解密", path.display()))?;
+    let entry = zip
+        .by_index_decrypt(index, pw.as_bytes())
+        .with_context(|| {
+            format!(
+                "解密条目 {} 失败：密码错误、压缩包损坏或加密方式不受支持",
+                path.display()
+            )
+        })?;
+    Ok(Box::new(entry))
+}
+
+/// Context added to failures while draining an entry's data.
+fn entry_context(path: &Path, encrypted: bool) -> String {
+    if encrypted {
+        format!("处理加密条目 {} 失败：密码错误或数据损坏", path.display())
+    } else {
+        format!("处理条目 {} 失败", path.display())
+    }
+}
+
+/// Streams exactly `size` bytes out of `entry` into `sink`.
+///
+/// Reading is bounded at `size + 1` bytes: once the declared size has been
+/// consumed, a single further byte is requested, which both proves the entry
+/// ended at exactly its declared size and drives the reader through EOF so
+/// the stored CRC is verified.
+fn stream_and_verify(
+    entry: &mut impl Read,
+    size: u64,
+    buf: &mut [u8],
+    mut sink: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<()> {
+    let mut remaining = size;
+    while remaining > 0 {
+        let want = (buf.len() as u64).min(remaining) as usize;
+        let read = entry.read(&mut buf[..want]).context("reading entry data")?;
+        if read == 0 {
+            bail!(
+                "entry data ended after {} of {size} declared bytes",
+                size - remaining
+            );
+        }
+        sink(&buf[..read]).context("storing entry data")?;
+        remaining -= read as u64;
+    }
+    let mut probe = [0_u8; 1];
+    if entry.read(&mut probe).context("verifying entry checksum")? != 0 {
+        bail!("entry holds more data than its declared size of {size} bytes");
+    }
+    Ok(())
+}
+
+/// Normalises the requested destination into a parent directory plus a
+/// basename, handling bare relative names such as `out` and trailing
+/// separators, and rejecting destinations that do not name a directory.
+fn resolve_dest(dest: &Path) -> Result<PathBuf> {
+    if dest
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!(
+            "destination {} must not contain '..' components",
+            dest.display()
+        );
+    }
+    let file_name = dest.file_name().ok_or_else(|| {
+        anyhow!(
+            "destination {} must end in a directory name",
+            dest.display()
+        )
+    })?;
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Ok(parent.join(file_name))
+}
+
+/// Refuses to continue when `path` already exists, dangling symlinks included.
+fn ensure_absent(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(_) => bail!("output path {} already exists", path.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("checking output path {}", path.display()))
+        }
+    }
+}
+
+/// Unpacks one chunk of planned files through a dedicated archive handle, so
+/// the archive file is opened once per worker instead of once per entry.
+///
+/// Every destination directory already exists: [`preflight`] lists all
+/// explicit and implicit directories and [`extract_zip`] creates them once
+/// before the workers start, so no per-file `create_dir_all` is needed here.
+fn extract_chunk(
+    archive: &Path,
+    root: &Path,
+    password: Option<&str>,
+    chunk: &[PlannedFile],
+) -> Result<()> {
+    let mut zip = open_archive(archive)?;
+    let mut buf = vec![0_u8; READ_BUF];
+    for file in chunk {
+        let dest = root.join(&file.path);
+        let mut entry = open_entry(&mut zip, file.index, password, &file.path, file.encrypted)?;
+        let mut out =
+            File::create_new(&dest).with_context(|| format!("creating {}", dest.display()))?;
+        stream_and_verify(&mut entry, file.size, &mut buf, |data| out.write_all(data))
+            .with_context(|| entry_context(&file.path, file.encrypted))?;
+    }
+    Ok(())
+}
+
+/// Extracts `archive` into a fresh directory at `dest`.
+///
+/// The whole archive is validated before anything is written. Extraction then
+/// proceeds inside a staging directory next to `dest`, which is renamed into
+/// place only after every entry has been written and checksum-verified, so a
+/// failure never leaves a partial destination behind. `jobs` must lie in
+/// `1..=32` and controls how many parallel workers unpack disjoint chunks of
+/// the file list.
+pub fn extract(archive: &Path, dest: &Path, jobs: usize) -> Result<()> {
+    extract_zip(archive, dest, jobs, None)
+}
+
+/// Extracts `archive` into a fresh directory at `dest`, decrypting entries
+/// with `password` when one is supplied.
+///
+/// Encrypted entries are rejected outright when `password` is `None`; a wrong
+/// password fails with an error naming the password. Limits are 1,000,000
+/// entries and 512 GiB uncompressed in total, and every file is written
+/// atomically through a staging directory after a full path preflight.
+pub fn extract_zip(archive: &Path, dest: &Path, jobs: usize, password: Option<&str>) -> Result<()> {
+    if !(1..=MAX_JOBS).contains(&jobs) {
+        bail!("jobs must be between 1 and {MAX_JOBS}, got {jobs}");
+    }
+    let dest = resolve_dest(dest)?;
+    ensure_absent(&dest)?;
+    let parent = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    if !parent.is_dir() {
+        bail!("destination parent {} does not exist", parent.display());
+    }
+
+    let mut zip = open_archive(archive)?;
+    let plan = preflight(&mut zip, archive, password)?;
+    drop(zip);
+
+    let temp: TempDir = Builder::new()
+        .prefix(".newzip-")
+        .tempdir_in(&parent)
+        .with_context(|| format!("creating a staging directory next to {}", dest.display()))?;
+    let root = temp.path().to_path_buf();
+
+    for path in &plan.dirs {
+        fs::create_dir_all(root.join(path))
+            .with_context(|| format!("creating directory {}", path.display()))?;
+    }
+
+    if !plan.files.is_empty() {
+        // At most `jobs` chunks; every chunk owns its file handle and archive.
+        let workers = jobs.min(plan.files.len());
+        let chunk_size = plan.files.len().div_ceil(workers);
+        plan.files
+            .par_chunks(chunk_size)
+            .try_for_each(|chunk| extract_chunk(archive, &root, password, chunk))?;
+    }
+
+    // Re-check right before the rename to narrow races with other processes.
+    ensure_absent(&dest)?;
+    let staged = temp.keep();
+    if let Err(error) = fs::rename(&staged, &dest) {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(error)
+            .with_context(|| format!("moving extracted data into {}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Compares the entry list a caller displayed against a freshly read listing.
+///
+/// A GUI selection only means something while the archive still matches the
+/// list the user saw, so the entry count plus the name, size and file/directory
+/// kind of *every* entry must agree. A replaced, truncated or edited archive is
+/// refused instead of steering extraction with stale indices.
+pub(crate) fn verify_snapshot(
+    current: &[crate::Entry],
+    expected: &[crate::Entry],
+    archive: &Path,
+) -> Result<()> {
+    if current.len() != expected.len() {
+        bail!(
+            "压缩包 {} 的条目列表已变化：当前 {} 条，界面快照 {} 条；请刷新列表后重试",
+            archive.display(),
+            current.len(),
+            expected.len()
+        );
+    }
+    for (index, (actual, snapshot)) in current.iter().zip(expected).enumerate() {
+        if actual.name != snapshot.name
+            || actual.size != snapshot.size
+            || actual.is_dir != snapshot.is_dir
+        {
+            bail!(
+                "压缩包 {} 的条目 {index} 与界面快照不一致（当前 {:?}，{} 字节，目录={}；快照 {:?}，{} 字节，目录={}）；请刷新列表后重试",
+                archive.display(),
+                actual.name,
+                actual.size,
+                actual.is_dir,
+                snapshot.name,
+                snapshot.size,
+                snapshot.is_dir
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validates a GUI selection: it must be non-empty and every index must address
+/// an entry of the listing that was just read. The result is sorted and
+/// duplicate-free, so the same selection is always applied in a fixed order.
+pub(crate) fn selected_indices(
+    indices: &[usize],
+    total: usize,
+    archive: &Path,
+) -> Result<Vec<usize>> {
+    if indices.is_empty() {
+        bail!("未选择任何条目，拒绝解压 {}", archive.display());
+    }
+    let mut sorted: Vec<usize> = Vec::with_capacity(indices.len());
+    for &index in indices {
+        if index >= total {
+            bail!(
+                "条目索引 {index} 越界，压缩包 {} 共有 {total} 个条目",
+                archive.display()
+            );
+        }
+        sorted.push(index);
+    }
+    sorted.sort_unstable();
+    sorted.dedup();
+    Ok(sorted)
+}
+
+/// Extracts exactly the selected entries of `archive` into a fresh directory at
+/// `dest`, creating nothing that was not selected.
+///
+/// `indices` are central-directory indices into `expected`, the listing the
+/// caller displayed; the caller includes every descendant of a selected
+/// directory. They are checked against a listing read right now, so a stale
+/// snapshot, an empty selection or an out-of-range index is refused before
+/// anything is written.
+///
+/// ZIP archives reuse the archive-wide `preflight` and the staging directory
+/// of [`extract_zip`]: only the selected directories, the selected files and
+/// the parents they need exist in the stage, every selected file is streamed
+/// with size/CRC bounds (decrypting it when `password` is supplied), and the
+/// finished stage is renamed into place atomically. A failure leaves neither a
+/// destination nor a partial tree behind, and unselected entries are never
+/// written — not even into a temporary tree. Like [`extract_zip`], an encrypted
+/// entry anywhere in the archive requires `password`, selected or not.
+///
+/// 7z/RAR archives are delegated to `seven::extract_selected`, which applies
+/// the same snapshot and selection checks to its own hardened engine path.
+pub fn extract_selected(
+    archive: &Path,
+    expected: &[crate::Entry],
+    indices: &[usize],
+    dest: &Path,
+    password: Option<&str>,
+) -> Result<()> {
+    if super::is_seven_container(archive)? {
+        // 7z/RAR 走随包引擎的既有加固路径；ZIP 预检只处理 ZIP 容器。
+        return crate::seven::extract_selected(archive, expected, indices, dest, password);
+    }
+    extract_selected_zip(archive, expected, indices, dest, password)
+}
+
+/// ZIP half of [`extract_selected`].
+fn extract_selected_zip(
+    archive: &Path,
+    expected: &[crate::Entry],
+    indices: &[usize],
+    dest: &Path,
+    password: Option<&str>,
+) -> Result<()> {
+    let current = crate::list(archive)?;
+    verify_snapshot(&current, expected, archive)?;
+    let selected = selected_indices(indices, current.len(), archive)?;
+
+    let dest = resolve_dest(dest)?;
+    ensure_absent(&dest)?;
+    let parent = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    if !parent.is_dir() {
+        bail!("destination parent {} does not exist", parent.display());
+    }
+
+    let mut zip = open_archive(archive)?;
+    let plan = preflight(&mut zip, archive, password)?;
+    let files_by_index: HashMap<usize, &PlannedFile> =
+        plan.files.iter().map(|file| (file.index, file)).collect();
+
+    // Only selected entries reach the stage: a directory index creates its
+    // directory, a file index is streamed below, and an index the preflight
+    // dropped (for example a "./" tar marker) is refused instead of guessed.
+    let mut chosen_dirs: Vec<PathBuf> = Vec::new();
+    let mut chosen_files: Vec<&PlannedFile> = Vec::new();
+    for &index in &selected {
+        if let Some(dir) = plan.dir_entries.get(&index) {
+            chosen_dirs.push(dir.clone());
+            continue;
+        }
+        let file = files_by_index.get(&index).copied().ok_or_else(|| {
+            anyhow!(
+                "条目索引 {index} 无法在压缩包 {} 的预检结果中定位，拒绝解压",
+                archive.display()
+            )
+        })?;
+        chosen_files.push(file);
+    }
+
+    let temp: TempDir = Builder::new()
+        .prefix(".newzip-")
+        .tempdir_in(&parent)
+        .with_context(|| format!("creating a staging directory next to {}", dest.display()))?;
+    let root = temp.path().to_path_buf();
+
+    for dir in &chosen_dirs {
+        fs::create_dir_all(root.join(dir))
+            .with_context(|| format!("creating directory {}", dir.display()))?;
+    }
+    for file in &chosen_files {
+        if let Some(parent) = file.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(root.join(parent))
+                .with_context(|| format!("creating directory {}", parent.display()))?;
+        }
+    }
+
+    let mut buf = vec![0_u8; READ_BUF];
+    for file in &chosen_files {
+        let target = root.join(&file.path);
+        let mut entry = open_entry(&mut zip, file.index, password, &file.path, file.encrypted)?;
+        let mut out =
+            File::create_new(&target).with_context(|| format!("creating {}", target.display()))?;
+        stream_and_verify(&mut entry, file.size, &mut buf, |data| out.write_all(data))
+            .with_context(|| entry_context(&file.path, file.encrypted))?;
+    }
+
+    // Re-check right before the rename to narrow races with other processes.
+    ensure_absent(&dest)?;
+    let staged = temp.keep();
+    if let Err(error) = fs::rename(&staged, &dest) {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(error)
+            .with_context(|| format!("moving extracted data into {}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Verifies every entry of `archive` without writing anything.
+pub fn test(archive: &Path) -> Result<()> {
+    test_zip(archive, None)
+}
+
+/// Verifies every entry of `archive` without writing anything, decrypting
+/// entries with `password` when one is supplied.
+///
+/// Every file is streamed through EOF so its size and stored CRC are checked.
+/// Encrypted entries without a password are refused, and a wrong password
+/// fails with an error naming the password.
+pub fn test_zip(archive: &Path, password: Option<&str>) -> Result<()> {
+    let mut zip = open_archive(archive)?;
+    let plan = preflight(&mut zip, archive, password)?;
+    let mut buf = vec![0_u8; READ_BUF];
+    for file in &plan.files {
+        let mut entry = open_entry(&mut zip, file.index, password, &file.path, file.encrypted)?;
+        stream_and_verify(&mut entry, file.size, &mut buf, |_| Ok(()))
+            .with_context(|| entry_context(&file.path, file.encrypted))?;
+    }
+    Ok(())
+}
+
+/// Reads a single entry by index into memory, bounded by `limit`.
+///
+/// The entry name passes the same [`super::safe_path`] preflight used for
+/// extraction, symlinks and directories are refused, and encrypted entries
+/// require `password` (a missing or wrong password is reported as such).
+/// Reading stops at the declared size, so the returned vector never exceeds
+/// `limit` bytes and the stored CRC is verified before the data is returned.
+pub fn read_zip(
+    archive: &Path,
+    index: usize,
+    password: Option<&str>,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let mut zip = open_archive(archive)?;
+    let (name, path, size, encrypted) = check_entry(&mut zip, archive, index, password)?;
+    if size > limit {
+        bail!("条目 {name:?} 声明 {size} 字节，超过读取上限 {limit} 字节");
+    }
+    let capacity = usize::try_from(size)
+        .map_err(|_| anyhow!("条目 {name:?} 声明 {size} 字节，超出本机可表示的内存长度"))?;
+    let mut data: Vec<u8> = Vec::with_capacity(capacity.min(READ_PREALLOC));
+    let mut buf = vec![0_u8; READ_BUF];
+    let mut entry = open_entry(&mut zip, index, password, &path, encrypted)?;
+    stream_and_verify(&mut entry, size, &mut buf, |chunk| {
+        data.extend_from_slice(chunk);
+        Ok(())
+    })
+    .with_context(|| {
+        if encrypted {
+            format!("读取加密条目 {name:?} 失败：密码错误或数据损坏")
+        } else {
+            format!("读取条目 {name:?} 失败")
+        }
+    })?;
+    if data.len() as u64 != size {
+        bail!(
+            "条目 {name:?} 读出 {} 字节，与声明的 {size} 字节不符",
+            data.len()
+        );
+    }
+    Ok(data)
+}
+
+/// Streams a single entry by index into `out` without buffering it whole.
+///
+/// Intended for multi-gigabyte game assets: exactly the declared number of
+/// bytes is written, then a single probe read drives the reader through EOF so
+/// the stored CRC is verified — output is therefore bounded by the entry size
+/// (at most 512 GiB) and never includes data past it. The entry name passes
+/// the [`super::safe_path`] preflight, symlinks and directories are refused,
+/// and encrypted entries are rejected without a password.
+pub fn stream_zip(
+    archive: &Path,
+    index: usize,
+    password: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let mut zip = open_archive(archive)?;
+    let (name, path, size, encrypted) = check_entry(&mut zip, archive, index, password)?;
+    let mut buf = vec![0_u8; READ_BUF];
+    let mut entry = open_entry(&mut zip, index, password, &path, encrypted)?;
+    stream_and_verify(&mut entry, size, &mut buf, |chunk| out.write_all(chunk)).with_context(
+        || {
+            if encrypted {
+                format!("流式读取加密条目 {name:?} 失败：密码错误或数据损坏")
+            } else {
+                format!("流式读取条目 {name:?} 失败")
+            }
+        },
+    )?;
+    Ok(())
+}
+
+/// One already-validated file entry whose compressed data can be released
+/// file-by-file on NTFS.
+///
+/// `start..end` is the absolute byte range of the *compressed data only*. It
+/// never covers a local file header, a data descriptor, the central directory
+/// or a byte of any other entry, so a caller may hand exactly this range to
+/// `FSCTL_SET_ZERO_DATA` once the entry has been extracted and verified.
+#[cfg(all(windows, feature = "gui"))]
+#[derive(Debug, Clone)]
+pub(crate) struct ReclaimFile {
+    /// Central-directory index, usable with `ZipArchive::by_index*`.
+    pub index: usize,
+    /// Sanitised destination path, relative to the extraction root.
+    pub path: PathBuf,
+    /// Uncompressed size declared by the entry.
+    pub size: u64,
+    /// Whether the central directory declares [`zip::CompressionMethod::Stored`]
+    /// for this entry.  It is never inferred from the length: a deflated entry
+    /// may occupy exactly as many bytes as it declares uncompressed.
+    pub stored: bool,
+    /// First byte of the compressed data (never a header).
+    pub start: u64,
+    /// One past the last byte of the compressed data.
+    pub end: u64,
+    /// CRC-32 stored in the central directory.
+    pub crc: u32,
+}
+
+/// Byte span of a single entry, used to prove that the local headers and
+/// compressed data of different entries can never overlap.
+#[cfg(all(windows, feature = "gui"))]
+#[derive(Clone, Copy)]
+struct EntrySpan {
+    /// Central-directory index this span belongs to.
+    index: usize,
+    /// First byte of the local file header.
+    header_start: u64,
+    /// First byte of the compressed data, i.e. one past the local header.
+    data_start: u64,
+    /// One past the last byte of the compressed data.
+    end: u64,
+    /// Whether the entry is stored (not deflated).
+    stored: bool,
+    /// CRC-32 stored in the central directory.
+    crc: u32,
+}
+
+/// Validates `archive` for per-file reclamation and returns the directories to
+/// create plus one [`ReclaimFile`] per file entry, in archive plan order.
+///
+/// The archive-wide [`preflight`] pass runs first (no password is ever offered
+/// here, so encrypted archives are refused), which checks names through
+/// [`super::safe_path`], duplicates and case clashes, symbolic links,
+/// duplicate file/directory roles, the entry-count and total-size ceilings and
+/// directory entries that declare data.
+///
+/// On top of that, this pass proves the byte layout of the archive before any
+/// range is trusted: a prepended/self-extracting stub (a non-zero
+/// `ZipArchive::offset`) is refused because every stored offset would be
+/// shifted, multi-disk archives are already rejected by the reader itself,
+/// only `Stored` and `Deflated` entries are accepted, every entry (directories
+/// included) must expose a data start at least one minimum local header after
+/// its header start, all ranges must end before the central directory, and no
+/// range — header included — may overlap another entry's range. Sizes must
+/// agree with the compression method, so a range can never be larger than the
+/// data actually promised for that entry.
+///
+/// Entry contents are deliberately never read and no CRC is computed here:
+/// resuming an extraction leaves the already-finished data regions punched
+/// out, so the compressed bytes may be gone. Content and CRC verification is
+/// the first pass's job.
+#[cfg(all(windows, feature = "gui"))]
+pub(crate) fn reclaim_plan<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    archive: &Path,
+) -> anyhow::Result<(Vec<PathBuf>, Vec<ReclaimFile>)> {
+    // Reuses every path, duplicate, total-size, symlink and layout check; a
+    // `None` password also rejects any encrypted entry before its offsets are
+    // believed.
+    let plan = preflight(zip, archive, None)?;
+
+    // All offsets below are relative to the start of the ZIP structure. Data
+    // before it (a self-extracting stub or arbitrary prefix) is invisible to
+    // them, so such an archive can never be reclaimed safely.
+    let base = zip.offset();
+    if base != 0 {
+        bail!(
+            "archive {} starts at byte {base} (self-extracting stub or prepended data); \
+             per-file reclaim is refused because the stored offsets would be shifted",
+            archive.display()
+        );
+    }
+
+    let cd_start = zip.central_directory_start();
+    let count = zip.len();
+    let mut spans: Vec<EntrySpan> = Vec::with_capacity(count);
+
+    for index in 0..count {
+        let entry = zip
+            .by_index(index)
+            .with_context(|| format!("reading entry {index} of {}", archive.display()))?;
+        let name = entry.name()?.into_owned();
+        let is_dir = entry.is_dir();
+        let method = entry.compression();
+        if !matches!(
+            method,
+            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+        ) {
+            bail!(
+                "entry {name:?} in {} uses compression {method:?}; \
+                 per-file reclaim only supports Stored and Deflated entries",
+                archive.display()
+            );
+        }
+        // Read the method the central directory actually declares; never guess
+        // from `compressed == size`, which is true for many deflated entries.
+        let stored = method == zip::CompressionMethod::Stored;
+        let header_start = entry.header_start();
+        let data_start = entry.data_start().ok_or_else(|| {
+            anyhow!(
+                "entry {name:?} in {} has no verifiable data start, refusing per-file reclaim",
+                archive.display()
+            )
+        })?;
+        let compressed = entry.compressed_size();
+        let size = entry.size();
+        let crc = entry.crc32();
+
+        if header_start >= cd_start {
+            bail!(
+                "entry {name:?} in {} has its local header at {header_start}, \
+                 at or beyond the central directory at {cd_start}",
+                archive.display()
+            );
+        }
+        // A local header is at least 30 bytes; a data start inside it would
+        // mean the stored offset cannot describe a real entry.
+        if data_start < header_start.saturating_add(30) {
+            bail!(
+                "entry {name:?} in {} starts its data at {data_start}, \
+                 inside its local header at {header_start}",
+                archive.display()
+            );
+        }
+        let end = data_start.checked_add(compressed).ok_or_else(|| {
+            anyhow!(
+                "entry {name:?} in {} has a byte range that overflows",
+                archive.display()
+            )
+        })?;
+        if end > cd_start {
+            bail!(
+                "entry {name:?} in {} has compressed data ending at {end}, \
+                 past the central directory at {cd_start}",
+                archive.display()
+            );
+        }
+
+        if is_dir && (size != 0 || compressed != 0) {
+            bail!(
+                "directory entry {name:?} in {} declares {size} uncompressed and \
+                 {compressed} compressed bytes",
+                archive.display()
+            );
+        }
+        if !is_dir {
+            if compressed > MAX_TOTAL_SIZE {
+                bail!(
+                    "entry {name:?} in {} declares {compressed} compressed bytes, \
+                     above the {MAX_TOTAL_SIZE} byte limit",
+                    archive.display()
+                );
+            }
+            if stored && compressed != size {
+                bail!(
+                    "stored entry {name:?} in {} declares {size} uncompressed but \
+                     {compressed} compressed bytes",
+                    archive.display()
+                );
+            }
+            if !stored && size > 0 && compressed == 0 {
+                bail!(
+                    "deflated entry {name:?} in {} declares {size} uncompressed bytes \
+                     but no compressed data",
+                    archive.display()
+                );
+            }
+        }
+
+        spans.push(EntrySpan {
+            index,
+            header_start,
+            data_start,
+            end,
+            stored,
+            crc,
+        });
+    }
+
+    // Sorted by header start, every span must start at or after the end of the
+    // previous one. Because each span runs from the local header through the
+    // last compressed byte, this one pass rules out data-over-data,
+    // data-over-header and header-over-header overlaps for all entries.
+    spans.sort_unstable_by_key(|span| (span.header_start, span.end));
+    // The first entry must start at byte zero. Together with the `offset()`
+    // check above this rejects self-extracting stubs and archives with
+    // prepended data independently of how the reader reports their offsets.
+    if let Some(first) = spans.first()
+        && first.header_start != 0
+    {
+        bail!(
+            "archive {} has data before its first entry (first local header at byte {}); \
+             prepended/self-extracting archives have shifted offsets and are refused",
+            archive.display(),
+            first.header_start
+        );
+    }
+    for pair in spans.windows(2) {
+        let previous = pair[0];
+        let next = pair[1];
+        if next.header_start < previous.end {
+            bail!(
+                "entry {} in {} overlaps entry {}: its local header at {} lies inside \
+                 bytes [{}, {})",
+                next.index,
+                archive.display(),
+                previous.index,
+                next.header_start,
+                previous.header_start,
+                previous.end
+            );
+        }
+    }
+
+    let by_index: HashMap<usize, EntrySpan> =
+        spans.iter().map(|span| (span.index, *span)).collect();
+    let mut files: Vec<ReclaimFile> = Vec::with_capacity(plan.files.len());
+    for file in &plan.files {
+        let span = by_index.get(&file.index).ok_or_else(|| {
+            anyhow!(
+                "entry {} of {} is missing from the reclaim validation",
+                file.index,
+                archive.display()
+            )
+        })?;
+        files.push(ReclaimFile {
+            index: file.index,
+            path: file.path.clone(),
+            size: file.size,
+            stored: span.stored,
+            start: span.data_start,
+            end: span.end,
+            crc: span.crc,
+        });
+    }
+
+    Ok((plan.dirs, files))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::AesMode;
+    use zip::CompressionMethod;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    const PASSWORD: &str = "correct horse";
+
+    /// Unencrypted fixture in central-directory order: `empty/`, `a.txt`,
+    /// `sib/`, `sib/b.txt`, `deep/x/y.txt`. `deep/` and `deep/x/` are implicit:
+    /// no entry names them, so they are only reachable as parents.
+    fn plain_archive(dir: &Path) -> PathBuf {
+        let archive = dir.join("plain.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.add_directory("empty/", options).unwrap();
+        zip.start_file("a.txt", options).unwrap();
+        zip.write_all(b"alpha").unwrap();
+        zip.add_directory("sib/", options).unwrap();
+        zip.start_file("sib/b.txt", options).unwrap();
+        zip.write_all(b"beta").unwrap();
+        zip.start_file("deep/x/y.txt", options).unwrap();
+        zip.write_all(b"gamma").unwrap();
+        zip.finish().unwrap();
+        archive
+    }
+
+    /// AES-256 fixture: every file entry is encrypted, directory-free.
+    fn encrypted_archive(dir: &Path) -> PathBuf {
+        let archive = dir.join("secret.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        let options = SimpleFileOptions::default().with_aes_encryption(AesMode::Aes256, PASSWORD);
+        zip.start_file("secret.txt", options).unwrap();
+        zip.write_all(b"top secret").unwrap();
+        zip.start_file("other.txt", options).unwrap();
+        zip.write_all(b"other secret").unwrap();
+        zip.finish().unwrap();
+        archive
+    }
+
+    fn index_of(entries: &[crate::Entry], name: &str) -> usize {
+        entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("missing entry {name:?}"))
+    }
+
+    /// Names in `dir`, sorted, to prove that failures leave no staging
+    /// directory behind.
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn extract_selected_writes_only_selection_with_implicit_parents() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let entries = crate::list(&archive).unwrap();
+        let dest = td.path().join("out");
+
+        let selected = [
+            index_of(&entries, "a.txt"),
+            index_of(&entries, "deep/x/y.txt"),
+        ];
+        extract_selected(&archive, &entries, &selected, &dest, None).unwrap();
+
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(
+            fs::read(dest.join("deep").join("x").join("y.txt")).unwrap(),
+            b"gamma"
+        );
+        // The implicit parents of the selected file exist, nothing else does.
+        assert!(dest.join("deep").is_dir());
+        assert!(dest.join("deep").join("x").is_dir());
+        assert!(!dest.join("sib").exists());
+        assert!(!dest.join("sib").join("b.txt").exists());
+        assert!(!dest.join("empty").exists());
+        // Successful extraction leaves no staging directory behind.
+        assert_eq!(dir_names(td.path()), vec!["out", "plain.zip"]);
+    }
+
+    #[test]
+    fn extract_selected_creates_selected_directories_and_descendants() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let entries = crate::list(&archive).unwrap();
+
+        // An explicitly selected empty directory is created even without files.
+        let dest = td.path().join("out");
+        let selected = [index_of(&entries, "empty/")];
+        extract_selected(&archive, &entries, &selected, &dest, None).unwrap();
+        assert!(dest.join("empty").is_dir());
+        assert_eq!(fs::read_dir(dest.join("empty")).unwrap().count(), 0);
+        assert!(!dest.join("a.txt").exists());
+        assert!(!dest.join("sib").exists());
+        assert!(!dest.join("deep").exists());
+
+        // A selected directory together with the descendant the caller listed
+        // keeps the full relative path; the unrelated `empty/` stays absent.
+        let both = td.path().join("both");
+        let selected = [index_of(&entries, "sib/"), index_of(&entries, "sib/b.txt")];
+        extract_selected(&archive, &entries, &selected, &both, None).unwrap();
+        assert!(both.join("sib").is_dir());
+        assert_eq!(fs::read(both.join("sib").join("b.txt")).unwrap(), b"beta");
+        assert!(!both.join("a.txt").exists());
+        assert!(!both.join("empty").exists());
+        assert!(!both.join("deep").exists());
+    }
+
+    #[test]
+    fn extract_selected_rejects_empty_and_out_of_range_selection() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let entries = crate::list(&archive).unwrap();
+        let dest = td.path().join("out");
+
+        let empty: [usize; 0] = [];
+        assert!(extract_selected(&archive, &entries, &empty, &dest, None).is_err());
+        assert!(!dest.exists());
+
+        for out_of_range in [entries.len(), entries.len() + 7, usize::MAX] {
+            let err =
+                extract_selected(&archive, &entries, &[out_of_range], &dest, None).unwrap_err();
+            assert!(err.to_string().contains("越界"), "unexpected error: {err}");
+            assert!(!dest.exists());
+        }
+        // No destination and no staging directory was ever created.
+        assert_eq!(dir_names(td.path()), vec!["plain.zip"]);
+    }
+
+    #[test]
+    fn extract_selected_rejects_stale_snapshot() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let entries = crate::list(&archive).unwrap();
+        let dest = td.path().join("out");
+        let selected = [index_of(&entries, "a.txt")];
+
+        let mut resized = entries.clone();
+        resized[0].size += 1;
+        let err = extract_selected(&archive, &resized, &selected, &dest, None).unwrap_err();
+        assert!(err.to_string().contains("快照"), "unexpected error: {err}");
+
+        let mut renamed = entries.clone();
+        renamed[3].name = "sib/other.txt".to_string();
+        let err = extract_selected(&archive, &renamed, &selected, &dest, None).unwrap_err();
+        assert!(err.to_string().contains("快照"), "unexpected error: {err}");
+
+        // A shorter snapshot is refused as well, even when its indices are valid.
+        let err = extract_selected(&archive, &entries[..2], &[0], &dest, None).unwrap_err();
+        assert!(
+            err.to_string().contains("已变化"),
+            "unexpected error: {err}"
+        );
+
+        assert!(!dest.exists());
+        assert_eq!(dir_names(td.path()), vec!["plain.zip"]);
+    }
+
+    #[test]
+    fn extract_selected_refuses_existing_destination() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let entries = crate::list(&archive).unwrap();
+        let dest = td.path().join("out");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("keep.txt"), b"keep").unwrap();
+
+        let err = extract_selected(
+            &archive,
+            &entries,
+            &[index_of(&entries, "a.txt")],
+            &dest,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("already exists"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        assert_eq!(dir_names(td.path()), vec!["out", "plain.zip"]);
+    }
+
+    #[test]
+    fn extract_selected_handles_encrypted_entries_with_password() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = encrypted_archive(td.path());
+        let entries = crate::list(&archive).unwrap();
+        let selected = [index_of(&entries, "secret.txt")];
+
+        let dest = td.path().join("ok");
+        extract_selected(&archive, &entries, &selected, &dest, Some(PASSWORD)).unwrap();
+        assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), b"top secret");
+        assert!(!dest.join("other.txt").exists());
+
+        // A wrong password fails and leaves neither a destination nor a stage.
+        let wrong = td.path().join("wrong");
+        let err =
+            extract_selected(&archive, &entries, &selected, &wrong, Some("nope")).unwrap_err();
+        assert!(err.to_string().contains("密码"), "unexpected error: {err}");
+        assert!(!wrong.exists());
+        assert_eq!(dir_names(td.path()), vec!["ok", "secret.zip"]);
+
+        // Without a password the encrypted archive is refused up front.
+        let missing = td.path().join("missing");
+        let err = extract_selected(&archive, &entries, &selected, &missing, None).unwrap_err();
+        assert!(err.to_string().contains("密码"), "unexpected error: {err}");
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn parallel_extraction_preserves_nested_and_large_files() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("pipeline.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for index in 0..80 {
+            zip.start_file(
+                format!("nested/group-{}/file-{index}.txt", index % 7),
+                options,
+            )
+            .unwrap();
+            zip.write_all(format!("payload-{index}\n").as_bytes())
+                .unwrap();
+        }
+        let large = vec![b'L'; 256 * 1024 + 4096];
+        zip.start_file("large.bin", options).unwrap();
+        zip.write_all(&large).unwrap();
+        zip.finish().unwrap();
+
+        let serial = td.path().join("serial");
+        let parallel = td.path().join("parallel");
+        extract_zip(&archive, &serial, 1, None).unwrap();
+        extract_zip(&archive, &parallel, 4, None).unwrap();
+        for index in 0..80 {
+            let relative = format!("nested/group-{}/file-{index}.txt", index % 7);
+            let expected = format!("payload-{index}\n").into_bytes();
+            assert_eq!(fs::read(serial.join(&relative)).unwrap(), expected);
+            assert_eq!(fs::read(parallel.join(relative)).unwrap(), expected);
+        }
+        assert_eq!(fs::read(serial.join("large.bin")).unwrap(), large);
+        assert_eq!(fs::read(parallel.join("large.bin")).unwrap(), large);
+    }
+
+    #[test]
+    fn parallel_extraction_preserves_encryption_and_wrong_password_cleanup() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = encrypted_archive(td.path());
+        let output = td.path().join("decrypted");
+        extract_zip(&archive, &output, 4, Some(PASSWORD)).unwrap();
+        assert_eq!(fs::read(output.join("secret.txt")).unwrap(), b"top secret");
+
+        let wrong = td.path().join("wrong");
+        let error = extract_zip(&archive, &wrong, 4, Some("nope")).unwrap_err();
+        assert!(
+            error.to_string().contains("密码"),
+            "unexpected error: {error}"
+        );
+        assert!(!wrong.exists());
+        assert_eq!(dir_names(td.path()), vec!["decrypted", "secret.zip"]);
+    }
+
+    /// CRC-32 over `data`, matching the value a ZIP central directory stores
+    /// for uncompressed payloads.
+    #[cfg(all(windows, feature = "gui"))]
+    fn crc32(data: &[u8]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(data);
+        hasher.finalize()
+    }
+
+    /// Minimal stored-only ZIP entry for handcrafted archives: the declared
+    /// sizes may exceed `data` on purpose, which is how an overlapping data
+    /// region is simulated.
+    #[cfg(all(windows, feature = "gui"))]
+    struct CraftedEntry<'a> {
+        name: &'a [u8],
+        data: &'a [u8],
+        declared_size: u32,
+        declared_compressed: u32,
+    }
+
+    /// Writes a stored-only ZIP with correct structure but caller-chosen size
+    /// fields, so malformed layouts can be produced without a raw byte hex
+    /// blob. Local headers and the central directory carry the same declared
+    /// sizes, so only the physical data placement differs.
+    #[cfg(all(windows, feature = "gui"))]
+    fn craft_zip(entries: &[CraftedEntry<'_>]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::new();
+        for entry in entries {
+            offsets.push(u32::try_from(out.len()).unwrap());
+            out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0_u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0_u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0_u16.to_le_bytes()); // time
+            out.extend_from_slice(&0_u16.to_le_bytes()); // date
+            out.extend_from_slice(&crc32(entry.data).to_le_bytes());
+            out.extend_from_slice(&entry.declared_compressed.to_le_bytes());
+            out.extend_from_slice(&entry.declared_size.to_le_bytes());
+            out.extend_from_slice(&u16::try_from(entry.name.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes()); // extra length
+            out.extend_from_slice(entry.name);
+            out.extend_from_slice(entry.data);
+        }
+        let cd_start = out.len();
+        for (entry, offset) in entries.iter().zip(&offsets) {
+            out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0_u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0_u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0_u16.to_le_bytes()); // time
+            out.extend_from_slice(&0_u16.to_le_bytes()); // date
+            out.extend_from_slice(&crc32(entry.data).to_le_bytes());
+            out.extend_from_slice(&entry.declared_compressed.to_le_bytes());
+            out.extend_from_slice(&entry.declared_size.to_le_bytes());
+            out.extend_from_slice(&u16::try_from(entry.name.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes()); // extra length
+            out.extend_from_slice(&0_u16.to_le_bytes()); // comment length
+            out.extend_from_slice(&0_u16.to_le_bytes()); // disk number start
+            out.extend_from_slice(&0_u16.to_le_bytes()); // internal attributes
+            out.extend_from_slice(&0_u32.to_le_bytes()); // external attributes
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(entry.name);
+        }
+        let cd_size = out.len() - cd_start;
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0_u16.to_le_bytes()); // central directory disk
+        out.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(cd_size).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(cd_start).unwrap().to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes()); // comment length
+        out
+    }
+
+    /// Mixed-method archive: an explicit directory, a stored file and a
+    /// deflated file.
+    #[cfg(all(windows, feature = "gui"))]
+    fn mixed_archive(dir: &Path) -> PathBuf {
+        let archive = dir.join("mixed.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        zip.add_directory("dir/", SimpleFileOptions::default())
+            .unwrap();
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("dir/s.txt", stored).unwrap();
+        zip.write_all(b"stored payload").unwrap();
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("d.txt", deflated).unwrap();
+        zip.write_all(b"deflated payload deflated payload").unwrap();
+        zip.finish().unwrap();
+        archive
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "gui"))]
+    fn reclaim_plan_returns_data_only_ranges() {
+        use std::io::{Seek, SeekFrom};
+
+        let td = tempfile::tempdir().unwrap();
+        let archive = mixed_archive(td.path());
+        let mut zip = open_archive(&archive).unwrap();
+        let (dirs, files) = reclaim_plan(&mut zip, &archive).unwrap();
+        let cd_start = zip.central_directory_start();
+
+        assert_eq!(dirs, vec![PathBuf::from("dir")]);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, PathBuf::from("dir").join("s.txt"));
+        assert_eq!(files[0].size, b"stored payload".len() as u64);
+        assert_eq!(files[0].crc, crc32(b"stored payload"));
+        assert_eq!(files[1].path, PathBuf::from("d.txt"));
+        assert_eq!(files[1].crc, crc32(b"deflated payload deflated payload"));
+
+        // Every range stays below the central directory and never overlaps
+        // another entry's range.
+        let mut raw = File::open(&archive).unwrap();
+        for (position, file) in files.iter().enumerate() {
+            assert!(file.end <= cd_start, "range past central directory");
+            assert!(file.start < file.end, "empty data range");
+            for other in &files[position + 1..] {
+                assert!(
+                    file.end <= other.start || other.end <= file.start,
+                    "reclaim ranges overlap"
+                );
+            }
+            // A stored range reads back as its payload, proving that the range
+            // is the data area and not a header.
+            if file.path.ends_with("s.txt") {
+                let mut data = vec![0_u8; usize::try_from(file.end - file.start).unwrap()];
+                raw.seek(SeekFrom::Start(file.start)).unwrap();
+                raw.read_exact(&mut data).unwrap();
+                assert_eq!(data, b"stored payload");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "gui"))]
+    fn reclaim_plan_rejects_prepended_data() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let original = fs::read(&archive).unwrap();
+        let sfx = td.path().join("sfx.zip");
+        let mut bytes = vec![0x5A_u8; 1024];
+        bytes.extend_from_slice(&original);
+        fs::write(&sfx, bytes).unwrap();
+
+        let mut zip = open_archive(&sfx).unwrap();
+        let err = reclaim_plan(&mut zip, &sfx).unwrap_err();
+        assert!(
+            err.to_string().contains("offset"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg(all(windows, feature = "gui"))]
+    fn reclaim_plan_rejects_overlapping_data_regions() {
+        let td = tempfile::tempdir().unwrap();
+        let entries = |compressed: u32| {
+            [
+                CraftedEntry {
+                    name: b"a.txt",
+                    data: b"aaaa",
+                    declared_size: 4,
+                    declared_compressed: 4,
+                },
+                CraftedEntry {
+                    name: b"b.txt",
+                    data: b"bbbb",
+                    declared_size: compressed,
+                    declared_compressed: compressed,
+                },
+                CraftedEntry {
+                    name: b"c.txt",
+                    data: b"cccc",
+                    declared_size: 4,
+                    declared_compressed: 4,
+                },
+            ]
+        };
+
+        // Control: the same handcrafted layout is accepted while every data
+        // region ends exactly at the next entry.
+        let sane = td.path().join("sane.zip");
+        fs::write(&sane, craft_zip(&entries(4))).unwrap();
+        let mut zip = open_archive(&sane).unwrap();
+        let (_, files) = reclaim_plan(&mut zip, &sane).unwrap();
+        assert_eq!(files.len(), 3);
+
+        // `b.txt` claims 40 bytes of stored data but its bytes physically end
+        // after 4, so its data region swallows `c.txt`'s local header.
+        let overlap = td.path().join("overlap.zip");
+        fs::write(&overlap, craft_zip(&entries(40))).unwrap();
+        let mut zip = open_archive(&overlap).unwrap();
+        let err = reclaim_plan(&mut zip, &overlap).unwrap_err();
+        assert!(
+            err.to_string().contains("overlap"),
+            "unexpected error: {err}"
+        );
+    }
+}

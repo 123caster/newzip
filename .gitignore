@@ -1,0 +1,35 @@
+# Build products, local fixtures and release archives
+/target/
+/.work/
+/artifacts/
+__pycache__/
+*.py[cod]
+*.log
+
+# Local development tools and session records
+/.codex/
+/.claude/
+/AGENTS.md
+/scripts/Invoke-DshWorker.ps1
+/docs/交接/*
+!/docs/交接/模板.md
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Generated HTML copies
+/*.html
+/docs/**/*.html
+/verification/*.html
+
+# Recovery state, local settings and editor files
+.newzip-recovery
+.newzip-part-*
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
