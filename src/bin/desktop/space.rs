@@ -19,8 +19,14 @@
 //!   `.newzip-recovery`，续解必须重新明确选择同一模式并重新输入确认词；
 //! - 运行期间 [`Space::active`] 为真，窗口整体进入阻塞态，禁止其它操作；
 //! - 结束后若当前列表是整组卷中的任何一卷就立刻清空，绝不展示过期条目；
-//! - 绝不自动打开、运行或解压任何内容。
+//! - 唯一例外：首次运行在创建最终目标之前就失败（非续解、零已完成、零释放且
+//!   目标不存在）时原卷尚未被改动，此时保留当前列表，只提示核对错误原因与磁盘
+//!   可用空间；其余不确定情形（含后台线程意外断线）一律沿用原有保护与清理策略；
+//! - 失败原因里的磁盘空间不足只按 `io::Error` 的结构化错误码（Windows 112/39、
+//!   `ErrorKind::StorageFull`）从 anyhow 错误链中识别，绝不解析错误文本；
+//! - 绝不自动打开、运行或解压任何内容，也不自动删除、续解或跳过确认。
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -168,6 +174,38 @@ struct Progress {
     bytes: u64,
 }
 
+/// 后台任务失败时的结构化信息：原始文本原样保留，空间不足按错误链里的
+/// `io::Error` 判断，绝不解析文本。
+struct Failure {
+    /// 原始错误的完整文本（`{error:#}`），只展示、不改写。
+    message: String,
+    /// 错误链里是否有结构化的磁盘空间不足信号。
+    disk_full: bool,
+    /// 是否由后台任务正常返回；线程意外断线时为假，一律走原保护策略。
+    returned: bool,
+}
+
+impl Failure {
+    /// 后台任务正常返回的错误：原文本原样保留，空间不足按结构化错误链判断。
+    fn from_error(error: &anyhow::Error) -> Self {
+        Self {
+            message: format!("{error:#}"),
+            disk_full: disk_full_in_chain(error),
+            returned: true,
+        }
+    }
+
+    /// 后台线程意外断线：没有可信原因，只能按未知情形走原有的保护策略。
+    fn disconnected() -> Self {
+        Self {
+            message: "后台任务意外结束，没有返回结果。请保留全部原卷、输出目录与 .newzip-recovery 后重新选择「继续」"
+                .to_owned(),
+            disk_full: false,
+            returned: false,
+        }
+    }
+}
+
 /// 后台任务句柄。进度与取消标记与线程共享，结果通过通道回传。
 struct Job {
     /// 用户选择的入口文件，仅用于显示。
@@ -175,11 +213,13 @@ struct Job {
     /// 本次任务实际批准的全部原卷；结束时也用它判断是否需要清空当前列表。
     volumes: Vec<PathBuf>,
     dest: PathBuf,
+    /// 本次是否续解：续解失败一律沿用原有的保护与清理策略。
+    resume: bool,
     /// 本次任务是否开启了分块释放，仅用于界面提示。
     streaming: bool,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
-    rx: Receiver<Result<u64, String>>,
+    rx: Receiver<Result<u64, Failure>>,
     cancelling: bool,
 }
 
@@ -353,15 +393,15 @@ fn poll(app: &mut App, ctx: &egui::Context) {
             app.more.space.job = Some(job);
             return;
         }
-        Err(TryRecvError::Disconnected) => Err(
-            "后台任务意外结束，没有返回结果。请保留全部原卷、输出目录与 .newzip-recovery 后重新选择「继续」"
-                .to_owned(),
-        ),
+        Err(TryRecvError::Disconnected) => Err(Failure::disconnected()),
     };
 
     let progress = job.snapshot();
     let volumes = job.volumes.len();
-    let cleared = clear_if_current(app, ctx, &job.volumes);
+    // 只有首次运行、零完成、零释放且最终目标从未创建时才认定原卷尚未开始改动；
+    // 此时保留当前列表、不提示续解。其余不确定情形一律沿用原来的清理策略。
+    let untouched = untouched_first_run(&result, &progress, job.resume, &job.dest);
+    let cleared = !untouched && clear_if_current(app, ctx, &job.volumes);
     let (ok, status, detail) = match result {
         Ok(bytes) => (
             true,
@@ -373,15 +413,14 @@ fn poll(app: &mut App, ctx: &egui::Context) {
                 human_bytes(bytes)
             ),
         ),
-        Err(error) => (
+        Err(failure) => (
             false,
-            "省空间解压未完成，请按提示保留恢复数据".to_owned(),
-            format!(
-                "省空间解压未完成（已完成 {}/{} 项，实际释放 {}；共 {volumes} 个原卷）：\n{error}\n\n{RECOVERY_HINT}",
-                progress.done,
-                progress.total,
-                human_bytes(progress.bytes)
-            ),
+            if untouched {
+                "省空间解压未完成：本次尚未创建输出，请核对磁盘空间与错误原因后重试".to_owned()
+            } else {
+                "省空间解压未完成，请按提示保留恢复数据".to_owned()
+            },
+            failure_detail(&failure, &progress, volumes, untouched, &job.dest),
         ),
     };
 
@@ -394,6 +433,112 @@ fn poll(app: &mut App, ctx: &egui::Context) {
     app.error = !ok;
     app.more.space.ui = Some(Wizard::result(ok, detail));
     ctx.request_repaint();
+}
+
+/// 首次运行在创建最终目标之前就失败：非续解、没有任何条目完成、没有释放任何
+/// 空间，且 `symlink_metadata(dest)` 明确返回 `NotFound`。三者缺一就按未知情形
+/// 处理，绝不猜测。`Ok` 结果或后台线程断线同样不属于这一情形。
+fn untouched_first_run(
+    result: &Result<u64, Failure>,
+    progress: &Progress,
+    resume: bool,
+    dest: &Path,
+) -> bool {
+    let Err(failure) = result else {
+        return false;
+    };
+    if resume || !failure.returned {
+        return false;
+    }
+    if progress.done != 0 || progress.bytes != 0 {
+        return false;
+    }
+    matches!(std::fs::symlink_metadata(dest), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// 失败说明：原始错误文本原样保留。首次运行尚未创建输出时只提示核对磁盘空间
+/// 与错误原因、重新走一次「首次解压」，绝不提示续解；其余情形沿用恢复提示。
+fn failure_detail(
+    failure: &Failure,
+    progress: &Progress,
+    volumes: usize,
+    untouched: bool,
+    dest: &Path,
+) -> String {
+    let mut detail = format!(
+        "省空间解压未完成（已完成 {}/{} 项，实际释放 {}；共 {volumes} 个原卷）：\n{}\n",
+        progress.done,
+        progress.total,
+        human_bytes(progress.bytes),
+        failure.message
+    );
+    if untouched {
+        detail.push_str("\n本次没有任何条目完成，也没有释放任何空间，最终目标尚未创建。\n");
+        if failure.disk_full {
+            detail.push_str(
+                "磁盘空间不足。请至少为下一个文件或分块腾出空间，并预留文件系统所需的余量。后续条目可能需要更多空间。\n",
+            );
+        }
+        detail.push_str(
+            "• 请核对上面的错误原因，并检查最终目标所在磁盘的可用空间。\n\
+             • 处理后重新选择「首次解压」，重新确认源、父文件夹与确认词后再试一次。\n\
+             • 当前列表保持不变；本次没有创建输出目录，也没有完成任何条目。\n",
+        );
+        detail.push_str(&format!("• 输出路径：{}", dest.display()));
+        return detail;
+    }
+    if failure.disk_full {
+        detail.push_str(&disk_full_hint(dest));
+    }
+    detail.push('\n');
+    detail.push_str(RECOVERY_HINT);
+    detail
+}
+
+/// 磁盘空间不足的简短提示：给出需要腾出空间与输出路径；只有输出目录里确实已有
+/// `.newzip-recovery` 时才提示按同样模式续解，并明确要求保留全部原卷与输出。
+fn disk_full_hint(dest: &Path) -> String {
+    let mode_hint = if has_recovery_marker(dest) {
+        "该输出目录已有 .newzip-recovery：请原样保留所有原卷、已解文件与 .newzip-part-*，腾出空间后选择「继续」，并按与本次相同的分块开关重新输入确认词。"
+    } else {
+        "请原样保留所有原卷与已解文件，腾出空间后重新确认再试。"
+    };
+    format!(
+        "磁盘空间不足。请至少为下一个文件或分块腾出空间，并预留文件系统所需的余量。后续条目可能需要更多空间。\n输出路径：{}\n{mode_hint}\n",
+        dest.display()
+    )
+}
+
+/// 输出目录里是否已有续解标记；只读检查，绝不创建或修改任何内容。
+fn has_recovery_marker(dest: &Path) -> bool {
+    dest.join(RECOVERY_MARKER).exists()
+}
+
+/// 从 anyhow 错误链里找出结构化的磁盘空间不足信号：只认 `io::Error` 的错误码与
+/// 错误类型，绝不从错误文本里猜。
+fn disk_full_in_chain(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<io::Error>().is_some_and(is_disk_full))
+}
+
+/// `StorageFull` 是跨平台的标准错误类型；Windows 上再认两个原始错误码
+/// （39 = 句柄所在磁盘已满，112 = 磁盘空间不足）。
+fn is_disk_full(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_HANDLE_DISK_FULL: i32 = 39;
+        const ERROR_DISK_FULL: i32 = 112;
+        if let Some(code) = error.raw_os_error()
+            && (code == ERROR_HANDLE_DISK_FULL || code == ERROR_DISK_FULL)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 只清空「正是这组原卷之一」的列表，其它包保持原样。
@@ -877,7 +1022,7 @@ fn begin(app: &mut App, ctx: &egui::Context, setup: Setup) {
                 thread_ctx.request_repaint();
             },
         );
-        let _ = tx.send(result.map_err(|error| format!("{error:#}")));
+        let _ = tx.send(result.map_err(|error| Failure::from_error(&error)));
         thread_ctx.request_repaint();
     });
 
@@ -885,6 +1030,7 @@ fn begin(app: &mut App, ctx: &egui::Context, setup: Setup) {
         entry,
         volumes: approved,
         dest,
+        resume,
         streaming,
         cancel,
         progress,
@@ -1815,5 +1961,197 @@ mod tests {
         wizard.authorize();
         let setup = ready_setup(&wizard).unwrap();
         assert!(setup.resume && setup.streaming);
+    }
+
+    /// 后台任务正常返回的失败，错误链里带原始错误。
+    fn failure(error: anyhow::Error) -> Failure {
+        Failure::from_error(&error)
+    }
+
+    fn no_progress() -> Progress {
+        Progress::default()
+    }
+
+    #[test]
+    fn first_run_failed_before_the_target_existed_keeps_the_list_and_never_mentions_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("尚未创建的输出");
+        let failed = failure(anyhow::anyhow!("预检失败：可用空间不足"));
+
+        assert!(
+            untouched_first_run(&Err(failed), &no_progress(), false, &dest),
+            "首次运行在创建目标前失败，原卷尚未改动"
+        );
+
+        let failed = failure(anyhow::anyhow!("预检失败：可用空间不足"));
+        let detail = failure_detail(&failed, &no_progress(), 1, true, &dest);
+        // 不能机械追加续解提示，也不能声称列表中的原卷被改动。
+        assert!(!detail.contains(RECOVERY_HINT), "{detail}");
+        assert!(
+            !detail.contains("继续") && !detail.contains("续解"),
+            "{detail}"
+        );
+        assert!(!detail.contains("被改动"), "{detail}");
+        assert!(!detail.contains("当前列表已清空"), "{detail}");
+        // 必须提示核对磁盘可用空间与错误原因，并重新走首次解压。
+        assert!(detail.contains("磁盘"), "{detail}");
+        assert!(detail.contains("可用空间"), "{detail}");
+        assert!(detail.contains("首次解压"), "{detail}");
+        assert!(
+            detail.contains("预检失败：可用空间不足"),
+            "原始错误必须原样保留"
+        );
+        assert!(
+            detail.contains(&dest.display().to_string()),
+            "必须给出输出路径"
+        );
+        assert!(detail.contains("当前列表保持不变"), "{detail}");
+    }
+
+    #[test]
+    fn uncertain_failures_keep_the_original_protection_and_cleanup_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("不存在的目录");
+        let dest = dir.path().join("已完成一部分的输出");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let cases = [
+            (
+                "续解失败",
+                Err(failure(anyhow::anyhow!("续解失败"))),
+                true,
+                Progress::default(),
+                missing.as_path(),
+            ),
+            (
+                "已有完成的条目",
+                Err(failure(anyhow::anyhow!("第 2 项失败"))),
+                false,
+                Progress {
+                    done: 1,
+                    total: 3,
+                    bytes: 0,
+                },
+                missing.as_path(),
+            ),
+            (
+                "已释放过空间",
+                Err(failure(anyhow::anyhow!("第 2 项失败"))),
+                false,
+                Progress {
+                    done: 1,
+                    total: 3,
+                    bytes: 4096,
+                },
+                missing.as_path(),
+            ),
+            (
+                "目标已存在",
+                Err(failure(anyhow::anyhow!("写入失败"))),
+                false,
+                Progress::default(),
+                dest.as_path(),
+            ),
+            (
+                "后台线程断线",
+                Err(Failure::disconnected()),
+                false,
+                Progress::default(),
+                missing.as_path(),
+            ),
+            (
+                "成功结果",
+                Ok(1024),
+                false,
+                Progress::default(),
+                missing.as_path(),
+            ),
+        ];
+
+        for (name, result, resume, progress, path) in cases {
+            assert!(
+                !untouched_first_run(&result, &progress, resume, path),
+                "不确定情形必须沿用原保护策略：{name}"
+            );
+            if let Err(failed) = &result {
+                let detail = failure_detail(failed, &progress, 2, false, path);
+                assert!(detail.contains(RECOVERY_HINT), "{name}：{detail}");
+                assert!(detail.contains(&failed.message), "{name}：原始错误必须保留");
+                assert!(!detail.contains("当前列表保持不变"), "{name}：{detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn disk_full_is_detected_from_structured_io_errors_only() {
+        // 跨平台的标准错误类型。
+        let full = io::Error::from(io::ErrorKind::StorageFull);
+        let error = anyhow::Error::new(full).context("写入输出失败");
+        assert!(disk_full_in_chain(&error), "应识别 StorageFull");
+
+        // 仅仅文本里出现 112/39 或“磁盘空间不足”绝不算数。
+        let text_only = anyhow::anyhow!("错误 112: 磁盘空间不足 39");
+        assert!(!disk_full_in_chain(&text_only), "不能靠字符串猜测错误码");
+
+        let other = anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(!disk_full_in_chain(&other));
+
+        // 深层包装的错误同样能被找到，且原始文本保持不变。
+        let deep = anyhow::Error::new(io::Error::from(io::ErrorKind::StorageFull))
+            .context("分块写入")
+            .context("省空间解压");
+        assert!(disk_full_in_chain(&deep));
+        assert!(failure(deep).message.contains("分块写入"));
+
+        #[cfg(windows)]
+        {
+            for code in [112, 39] {
+                let error = anyhow::Error::new(io::Error::from_raw_os_error(code));
+                assert!(disk_full_in_chain(&error), "应识别 Windows 错误码 {code}");
+            }
+            let other = anyhow::Error::new(io::Error::from_raw_os_error(5));
+            assert!(!disk_full_in_chain(&other));
+        }
+    }
+
+    #[test]
+    fn disk_full_hint_names_the_path_and_only_offers_resume_when_a_marker_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("输出");
+        std::fs::create_dir_all(&dest).unwrap();
+        let full = || {
+            failure(anyhow::Error::new(io::Error::from(io::ErrorKind::StorageFull)).context("写入"))
+        };
+
+        // 还没有标记：给出空间与输出路径，但不提示已有清单可续解。
+        let detail = failure_detail(&full(), &Progress::default(), 2, false, &dest);
+        assert!(detail.contains("磁盘空间不足"), "{detail}");
+        assert!(detail.contains("腾出"), "{detail}");
+        assert!(detail.contains(&dest.display().to_string()), "{detail}");
+        assert!(!detail.contains("已有 .newzip-recovery"), "{detail}");
+        assert!(detail.contains(RECOVERY_HINT), "保留原有的保护提示");
+
+        // 已有标记：同模式续解，并要求原样保留所有原卷、输出与 .newzip-part-*。
+        std::fs::create_dir_all(dest.join(RECOVERY_MARKER)).unwrap();
+        let detail = failure_detail(&full(), &Progress::default(), 2, false, &dest);
+        assert!(detail.contains("已有 .newzip-recovery"), "{detail}");
+        assert!(detail.contains("继续"), "{detail}");
+        assert!(detail.contains("相同"), "{detail}");
+        for keep in ["原卷", "已解文件", ".newzip-part-*"] {
+            assert!(detail.contains(keep), "必须要求保留 {keep}：{detail}");
+        }
+        // 绝不承诺尾部删除部分失败也是安全的。
+        for promise in ["不会丢失", "绝对安全", "一定安全", "无需核对"] {
+            assert!(!detail.contains(promise), "{detail}");
+        }
+
+        // 首次运行尚未创建目标时同样给出输出路径，但仍不提示续解。
+        let missing = dir.path().join("尚未创建");
+        let detail = failure_detail(&full(), &Progress::default(), 1, true, &missing);
+        assert!(detail.contains(&missing.display().to_string()), "{detail}");
+        assert!(
+            !detail.contains("继续") && !detail.contains("续解"),
+            "{detail}"
+        );
     }
 }
