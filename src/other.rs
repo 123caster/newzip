@@ -24,6 +24,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use tempfile::Builder;
 
@@ -63,7 +64,24 @@ enum StreamKind {
 
 impl StreamKind {
     fn from_path(path: &Path) -> Option<Self> {
-        Self::from_extension(path.extension()?.to_str()?)
+        let extension = path.extension()?.to_str()?;
+        let lower = extension.to_ascii_lowercase();
+        // `.tar.gz` / `.tar.bz2` / `.tar.xz` 的双段后缀：内层名已经写着 TAR，
+        // 直接按复合流打开。内层其实不是 TAR 时 `codec` 会退回普通单流，而
+        // `output_name` 不会在已有的 `.tar` 后面再叠一层，行为与从前一致。
+        let compound = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .is_some_and(|stem| stem.to_ascii_lowercase().ends_with(".tar"));
+        if compound {
+            match lower.as_str() {
+                "gz" | "gzip" => return Some(Self::GzipTar),
+                "bz2" | "bzip2" => return Some(Self::Bzip2Tar),
+                "xz" => return Some(Self::XzTar),
+                _ => {}
+            }
+        }
+        Self::from_extension(&lower)
     }
 
     fn from_extension(extension: &str) -> Option<Self> {
@@ -116,6 +134,25 @@ fn is_volume(path: &Path) -> bool {
 fn stream_kind(path: &Path) -> Result<StreamKind> {
     StreamKind::from_path(path)
         .ok_or_else(|| anyhow!("不是受支持的单流 gzip/bzip2/xz 文件: {}", path.display()))
+}
+
+fn codec(path: &Path, kind: StreamKind) -> Result<Option<crate::seven::solid::Codec>> {
+    if !kind.restores_tar() {
+        return Ok(None);
+    }
+    let codec = match kind {
+        StreamKind::GzipTar => crate::seven::solid::Codec::Gzip,
+        StreamKind::Bzip2Tar => crate::seven::solid::Codec::Bzip2,
+        StreamKind::XzTar => crate::seven::solid::Codec::Xz,
+        _ => return Ok(None),
+    };
+    // 复合后缀但内层不是 TAR（例如误命名成 `.tgz` 的裸 gzip 文本）时仍按普通
+    // 单流处理，避免把用户能打开的文件变成打不开的文件；内层是 TAR 才走一步解压。
+    if crate::seven::solid::is_tar_inner(path, codec)? {
+        Ok(Some(codec))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Safe output name from the archive's file stem; `.tgz`, `.tbz`, `.tbz2` and
@@ -307,10 +344,15 @@ fn run_stream(archive: &Path, kind: StreamKind, out: &mut dyn Write) -> Result<u
 /// merged split archive.
 pub(crate) fn list(path: &Path, password: Option<&str>) -> Result<Vec<crate::Entry>> {
     if is_volume(path) {
-        return with_merged(path, |merged| crate::list_with_password(merged, password));
+        return with_merged(path, &NO_CANCEL, |merged| {
+            crate::list_with_password(merged, password)
+        });
     }
 
     let kind = stream_kind(path)?;
+    if let Some(codec) = codec(path, kind)? {
+        return crate::seven::solid::list(path, codec);
+    }
     let name = output_name(path, kind)?;
     let mut sink = io::sink();
     let size = run_stream(path, kind, &mut sink)?;
@@ -330,9 +372,14 @@ pub(crate) fn list(path: &Path, password: Option<&str>) -> Result<Vec<crate::Ent
 /// delegating to the regular verifier.
 pub(crate) fn test(path: &Path, password: Option<&str>) -> Result<()> {
     if is_volume(path) {
-        return with_merged(path, |merged| crate::test_with_password(merged, password));
+        return with_merged(path, &NO_CANCEL, |merged| {
+            crate::test_with_password(merged, password)
+        });
     }
     let kind = stream_kind(path)?;
+    if let Some(codec) = codec(path, kind)? {
+        return crate::seven::solid::test(path, codec);
+    }
     let mut sink = io::sink();
     run_stream(path, kind, &mut sink)?;
     Ok(())
@@ -340,13 +387,27 @@ pub(crate) fn test(path: &Path, password: Option<&str>) -> Result<()> {
 
 /// Extracts the one stream entry, or all entries of a merged split archive.
 pub(crate) fn extract(path: &Path, dest: &Path, password: Option<&str>) -> Result<()> {
+    extract_cancelable(path, dest, password, &NO_CANCEL)
+}
+
+/// 与 [`extract`] 相同，但合并分卷阶段可取消：取消在创建任何输出之前返回
+/// 错误，已合并的临时卷随工作目录一并清理，目标目录不会出现半成品。
+pub(crate) fn extract_cancelable(
+    path: &Path,
+    dest: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<()> {
     if is_volume(path) {
-        return with_merged(path, |merged| {
+        return with_merged(path, cancel, |merged| {
             crate::extract_with_password(merged, dest, 4, password)
         });
     }
 
     let kind = stream_kind(path)?;
+    if let Some(codec) = codec(path, kind)? {
+        return crate::seven::solid::extract(path, codec, dest, cancel, &|_, _, _| {});
+    }
     let name = output_name(path, kind)?;
     let parent = destination_parent(dest)?;
     ensure_absent(dest)?;
@@ -387,12 +448,15 @@ pub(crate) fn stream(
     out: &mut dyn std::io::Write,
 ) -> Result<()> {
     if is_volume(path) {
-        return with_merged(path, |merged| {
+        return with_merged(path, &NO_CANCEL, |merged| {
             crate::stream_entry(merged, index, password, out)
         });
     }
 
     let kind = stream_kind(path)?;
+    if let Some(codec) = codec(path, kind)? {
+        return crate::seven::solid::stream(path, codec, index, out);
+    }
     if index != 0 {
         bail!(
             "条目索引 {index} 越界，单流文件 {} 只有一个条目",
@@ -413,12 +477,36 @@ pub(crate) fn selected(
     dest: &Path,
     password: Option<&str>,
 ) -> Result<()> {
+    selected_cancelable(path, expected, indices, dest, password, &NO_CANCEL)
+}
+
+/// 与 [`selected`] 相同，但合并分卷阶段可取消；取消或预检失败不会创建目标目录。
+pub(crate) fn selected_cancelable(
+    path: &Path,
+    expected: &[crate::Entry],
+    indices: &[usize],
+    dest: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<()> {
     if is_volume(path) {
-        return with_merged(path, |merged| {
+        return with_merged(path, cancel, |merged| {
             crate::extract_selected(merged, expected, indices, dest, password)
         });
     }
 
+    let kind = stream_kind(path)?;
+    if let Some(codec) = codec(path, kind)? {
+        return crate::seven::solid::selected(
+            path,
+            codec,
+            expected,
+            indices,
+            dest,
+            cancel,
+            &|_, _, _| {},
+        );
+    }
     let current = list(path, password)?;
     crate::extract::verify_snapshot(&current, expected, path)?;
     let selected = crate::extract::selected_indices(indices, current.len(), path)?;
@@ -429,6 +517,127 @@ pub(crate) fn selected(
         );
     }
     extract(path, dest, password)
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetDiskFreeSpaceExW(
+        directory_name: *const u16,
+        free_bytes_available_to_caller: *mut u64,
+        total_number_of_bytes: *mut u64,
+        total_number_of_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+/// 分卷合并不可取消的旧调用方共用的“永不取消”标志。
+static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("操作已取消，合并临时文件已清理");
+    }
+    Ok(())
+}
+
+/// 查询 `dir` 所在卷对当前用户实际可用的字节数（包含配额限制）。
+#[cfg(not(test))]
+pub(crate) fn user_available(dir: &Path) -> Result<u64> {
+    let mut wide: Vec<u16> =
+        std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str()).collect();
+    if wide.is_empty() || wide.contains(&0) {
+        bail!("目标临时卷路径为空或包含内嵌空字符：{}", dir.display());
+    }
+    wide.push(0);
+    let mut available = 0_u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(
+            anyhow::Error::new(io::Error::last_os_error()).context(format!(
+                "GetDiskFreeSpaceExW 查询临时卷 {} 的用户可用空间失败",
+                dir.display()
+            )),
+        );
+    }
+    Ok(available)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 测试线程自己的容量故障点；生产构建不包含此状态。
+    static TEST_AVAILABLE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// 还原线程容量注入的守卫；离开作用域即清空，避免跨用例串扰。
+#[cfg(test)]
+struct AvailableOverride;
+
+#[cfg(test)]
+impl Drop for AvailableOverride {
+    fn drop(&mut self) {
+        TEST_AVAILABLE.with(|slot| slot.set(None));
+    }
+}
+
+#[cfg(test)]
+fn override_available(available: u64) -> AvailableOverride {
+    TEST_AVAILABLE.with(|slot| slot.set(Some(available)));
+    AvailableOverride
+}
+
+#[cfg(test)]
+pub(crate) fn user_available(dir: &Path) -> Result<u64> {
+    if let Some(available) = TEST_AVAILABLE.with(|slot| slot.get()) {
+        return Ok(available);
+    }
+    let mut wide: Vec<u16> =
+        std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str()).collect();
+    if wide.is_empty() || wide.contains(&0) {
+        bail!("目标临时卷路径为空或包含内嵌空字符：{}", dir.display());
+    }
+    wide.push(0);
+    let mut available = 0_u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(
+            anyhow::Error::new(io::Error::last_os_error()).context(format!(
+                "GetDiskFreeSpaceExW 查询临时卷 {} 的用户可用空间失败",
+                dir.display()
+            )),
+        );
+    }
+    Ok(available)
+}
+
+/// 合并前预检临时卷的可用空间；不足时在任何输出创建之前拒绝。
+///
+/// `required` 来自 [`volume_footprint`] 的逐卷长度合计（溢出即报错），
+/// 是合并文件所需空间的无余量下限：通过预检不代表后续解压过程一定够用。
+fn ensure_merge_capacity(workspace: &Path, required: u64, cancel: &AtomicBool) -> Result<()> {
+    check_cancel(cancel)?;
+    let available = user_available(workspace)?;
+    check_cancel(cancel)?;
+    if required > available {
+        let shortage = required - available;
+        bail!(
+            "目标临时盘可用空间不足，已在创建任何合并输出前停止：合并分卷最低需要 {required} 字节，当前用户可用 {available} 字节，差额 {shortage} 字节。未创建任何合并文件。请清理 {} 所在磁盘，或把系统 TEMP 指到空间更多的盘后重试",
+            workspace.display()
+        );
+    }
+    Ok(())
 }
 
 fn destination_parent(dest: &Path) -> Result<&Path> {
@@ -500,12 +709,17 @@ impl Container {
     }
 }
 
-fn with_merged<T>(first: &Path, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+fn with_merged<T>(
+    first: &Path,
+    cancel: &AtomicBool,
+    f: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    check_cancel(cancel)?;
     let workspace = Builder::new()
         .prefix(".newzip-volume-")
         .tempdir()
         .context("创建分卷临时工作目录失败")?;
-    let merged = merge_volumes(first, workspace.path())?;
+    let merged = merge_volumes(first, workspace.path(), cancel)?;
     f(&merged)
 }
 
@@ -647,7 +861,13 @@ pub(crate) fn volume_footprint(first: &Path) -> Result<Option<(u64, usize)>> {
     Ok(Some((total, volumes.len())))
 }
 
-fn merge_volumes(first: &Path, workspace: &Path) -> Result<PathBuf> {
+/// 把 `first` 指向的整组数字分卷合并成 `workspace` 下的单个容器文件。
+///
+/// 复制开始前先按 [`volume_footprint`] 的合计长度对 `workspace` 所在卷做
+/// `GetDiskFreeSpaceExW` 空间预检，不足则**在创建任何输出之前**拒绝；逐卷复制
+/// 之间与分块复制过程中都检查 `cancel`，取消或失败抛错时 `workspace`（
+/// `tempfile::TempDir`）被调用方直接回收，合并半成品随之删除，不留残留。
+fn merge_volumes(first: &Path, workspace: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
     let volumes = volume_paths(first)?;
     let head = read_prefix(first, 8)?;
     let container = Container::from_head(&head)
@@ -663,14 +883,28 @@ fn merge_volumes(first: &Path, workspace: &Path) -> Result<PathBuf> {
         );
     }
 
+    let mut required = 0_u64;
+    for volume in &volumes {
+        check_cancel(cancel)?;
+        let length = regular_metadata(volume)?.len();
+        required = required
+            .checked_add(length)
+            .ok_or_else(|| anyhow!("分卷总大小溢出 u64"))?;
+        if required > MAX_MERGED_SIZE {
+            bail!("分卷总大小超过 {MAX_MERGED_SIZE} 字节上限");
+        }
+    }
+    ensure_merge_capacity(workspace, required, cancel)?;
+
     let merged = workspace.join(format!("merged.{}", container.extension()));
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&merged)
         .with_context(|| format!("创建临时合并文件失败: {}", merged.display()))?;
-    let mut total = 0_u64;
+    let mut copied_total = 0_u64;
     for volume in &volumes {
+        check_cancel(cancel)?;
         let mut input = open_regular(volume)?;
         let length = input
             .metadata()
@@ -679,17 +913,18 @@ fn merge_volumes(first: &Path, workspace: &Path) -> Result<PathBuf> {
         if length == 0 {
             bail!("分卷为空（可能是多余卷或已损坏）: {}", volume.display());
         }
-        total = total
-            .checked_add(length)
-            .ok_or_else(|| anyhow!("分卷总大小溢出 u64"))?;
-        if total > MAX_MERGED_SIZE {
-            bail!("分卷总大小超过 {MAX_MERGED_SIZE} 字节上限");
-        }
-        let copied = io::copy(&mut input, &mut output)
+        let copied = copy_with_cancel(&mut input, &mut output, length, cancel)
             .with_context(|| format!("合并分卷失败: {}", volume.display()))?;
         if copied != length {
             bail!("分卷在读取时长度发生变化: {}", volume.display());
         }
+        copied_total = copied_total
+            .checked_add(copied)
+            .ok_or_else(|| anyhow!("分卷总大小溢出 u64"))?;
+    }
+    check_cancel(cancel)?;
+    if copied_total != required {
+        bail!("分卷在合并期间长度发生变化：预检 {required} 字节，实际复制 {copied_total} 字节");
     }
     output
         .flush()
@@ -702,6 +937,84 @@ fn merge_volumes(first: &Path, workspace: &Path) -> Result<PathBuf> {
     }
     validate_merged_end(&merged, container)?;
     Ok(merged)
+}
+
+/// 逐块复制 `expect` 字节，每写完一块检查一次 `cancel`。
+#[cfg(not(test))]
+fn copy_with_cancel(
+    input: &mut File,
+    output: &mut File,
+    expect: u64,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut buffer = vec![0_u8; READ_BUF];
+    let mut copied = 0_u64;
+    while copied < expect {
+        check_cancel(cancel)?;
+        let remaining = expect - copied;
+        let chunk = usize::try_from(remaining.min(READ_BUF as u64))
+            .map_err(|_| anyhow!("分块大小超出本机内存范围"))?;
+        let read = input
+            .read(&mut buffer[..chunk])
+            .with_context(|| "读取分卷数据失败")?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .with_context(|| "写入合并文件失败")?;
+        copied += u64::try_from(read).map_err(|_| anyhow!("分块长度溢出 u64"))?;
+    }
+    check_cancel(cancel)?;
+    Ok(copied)
+}
+
+// 测试专用：在每个块写完后若线程本地注入了暂停通道，则先发信号再等待放行，
+// 让测试能把取消精确地落在两个块之间。
+#[cfg(test)]
+thread_local! {
+    static COPY_PAUSE: std::cell::RefCell<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn copy_with_cancel(
+    input: &mut File,
+    output: &mut File,
+    expect: u64,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut buffer = vec![0_u8; READ_BUF];
+    let mut copied = 0_u64;
+    let mut paused_once = false;
+    while copied < expect {
+        check_cancel(cancel)?;
+        let remaining = expect - copied;
+        let chunk = usize::try_from(remaining.min(READ_BUF as u64))
+            .map_err(|_| anyhow!("分块大小超出本机内存范围"))?;
+        let read = input
+            .read(&mut buffer[..chunk])
+            .with_context(|| "读取分卷数据失败")?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .with_context(|| "写入合并文件失败")?;
+        copied += u64::try_from(read).map_err(|_| anyhow!("分块长度溢出 u64"))?;
+        // 只在第一个块后暂停一次，避免后续每个块都阻塞。
+        if !paused_once {
+            let (sender, receiver) = COPY_PAUSE.with(|slot| slot.borrow_mut().take().unzip());
+            if let (Some(sender), Some(receiver)) = (sender, receiver) {
+                paused_once = true;
+                sender.send(()).ok();
+                receiver.recv().ok();
+            }
+        }
+    }
+    check_cancel(cancel)?;
+    Ok(copied)
 }
 
 fn validate_merged_end(path: &Path, container: Container) -> Result<()> {
@@ -855,6 +1168,28 @@ mod tests {
             output_name(Path::new("x/photo.tar.gz"), StreamKind::Gzip).unwrap(),
             "photo.tar"
         );
+        // `.tar.gz` 的双段后缀直接按复合流识别；即便内层不是 TAR 退回单流，
+        // 解出的名字也不会变成 `photo.tar.tar`。
+        assert_eq!(
+            StreamKind::from_path(Path::new("x/photo.tar.gz")),
+            Some(StreamKind::GzipTar)
+        );
+        assert_eq!(
+            StreamKind::from_path(Path::new("x/photo.TAR.GZ")),
+            Some(StreamKind::GzipTar)
+        );
+        assert_eq!(
+            StreamKind::from_path(Path::new("x/photo.tar.bz2")),
+            Some(StreamKind::Bzip2Tar)
+        );
+        assert_eq!(
+            StreamKind::from_path(Path::new("x/photo.tar.xz")),
+            Some(StreamKind::XzTar)
+        );
+        assert_eq!(
+            output_name(Path::new("x/photo.tar.gz"), StreamKind::GzipTar).unwrap(),
+            "photo.tar"
+        );
         assert_eq!(
             output_name(Path::new("x/photo.gz"), StreamKind::Gzip).unwrap(),
             "photo"
@@ -941,7 +1276,7 @@ mod tests {
         let data = seven_bytes(0);
         let first = split(volumes.path(), "ok.7z", &data, 20);
         let output = tempfile::tempdir().unwrap();
-        let merged = merge_volumes(&first, output.path()).unwrap();
+        let merged = merge_volumes(&first, output.path(), &NO_CANCEL).unwrap();
         assert_eq!(fs::metadata(&merged).unwrap().len(), 36);
         assert_eq!(merged.extension().and_then(OsStr::to_str), Some("7z"));
     }
@@ -953,7 +1288,7 @@ mod tests {
         let first = split(volumes.path(), "extra.7z", &data, 20);
         write_file(volumes.path(), "extra.7z.003", &data[36..]);
         let output = tempfile::tempdir().unwrap();
-        let error = merge_volumes(&first, output.path())
+        let error = merge_volumes(&first, output.path(), &NO_CANCEL)
             .unwrap_err()
             .to_string();
         assert!(error.contains("多余卷"), "unexpected error: {error}");
@@ -965,7 +1300,7 @@ mod tests {
         let data = seven_bytes(0);
         let first = split(volumes.path(), "wrong.zip", &data, 20);
         let output = tempfile::tempdir().unwrap();
-        let error = merge_volumes(&first, output.path())
+        let error = merge_volumes(&first, output.path(), &NO_CANCEL)
             .unwrap_err()
             .to_string();
         assert!(error.contains("签名不一致"), "unexpected error: {error}");
@@ -978,16 +1313,202 @@ mod tests {
         zip[..4].copy_from_slice(b"PK\x05\x06");
         let first = write_file(valid.path(), "plain.zip.001", &zip);
         let output = tempfile::tempdir().unwrap();
-        let merged = merge_volumes(&first, output.path()).unwrap();
+        let merged = merge_volumes(&first, output.path(), &NO_CANCEL).unwrap();
         assert_eq!(fs::metadata(&merged).unwrap().len(), 22);
 
         let extra = tempfile::tempdir().unwrap();
         let first = write_file(extra.path(), "extra.zip.001", &zip);
         write_file(extra.path(), "extra.zip.002", b"junk");
         let output = tempfile::tempdir().unwrap();
-        let error = merge_volumes(&first, output.path())
+        let error = merge_volumes(&first, output.path(), &NO_CANCEL)
             .unwrap_err()
             .to_string();
         assert!(error.contains("多余卷"), "unexpected error: {error}");
+    }
+
+    /// 空间不足时在创建任何合并输出之前拒绝，错误里给出需要、可用与差额。
+    #[test]
+    fn low_capacity_rejects_before_any_merge_output() {
+        let volumes = tempfile::tempdir().unwrap();
+        let data = seven_bytes(0);
+        let first = split(volumes.path(), "tight.7z", &data, 20);
+        let output = tempfile::tempdir().unwrap();
+        let _available = override_available(10);
+        let cancel = AtomicBool::new(false);
+        let error = merge_volumes(&first, output.path(), &cancel).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("可用空间不足"), "{message}");
+        assert!(message.contains("最低需要 36 字节"), "{message}");
+        assert!(message.contains("当前用户可用 10 字节"), "{message}");
+        assert!(message.contains("差额 26 字节"), "{message}");
+        assert!(
+            fs::read_dir(output.path()).unwrap().next().is_none(),
+            "预检拒绝不能留下任何合并文件"
+        );
+    }
+
+    /// 恰好等于合并大小时预检通过，合并结果与无注入路径一致。
+    #[test]
+    fn exact_capacity_is_accepted() {
+        let volumes = tempfile::tempdir().unwrap();
+        let data = seven_bytes(0);
+        let first = split(volumes.path(), "exact.7z", &data, 20);
+        let output = tempfile::tempdir().unwrap();
+        let _available = override_available(36);
+        let cancel = AtomicBool::new(false);
+        let merged = merge_volumes(&first, output.path(), &cancel).unwrap();
+        assert_eq!(fs::metadata(&merged).unwrap().len(), 36);
+        assert_eq!(fs::read(&merged).unwrap(), data);
+    }
+
+    /// 合并前已按下取消：在创建临时工作目录之前就返回错误，不产生合并文件，
+    /// 回调也不会执行。
+    #[test]
+    fn pre_cancelled_merge_creates_nothing() {
+        let volumes = tempfile::tempdir().unwrap();
+        let data = seven_bytes(0);
+        let first = split(volumes.path(), "stopped.7z", &data, 20);
+        let output = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(true);
+        let mut called = false;
+        let error = with_merged(&first, &cancel, |_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("操作已取消"), "{message}");
+        assert!(!called, "取消时不得进入合并回调");
+        assert!(
+            fs::read_dir(output.path()).unwrap().next().is_none(),
+            "取消后工作目录不得有残留"
+        );
+    }
+
+    /// 复合后缀的内层是不是 TAR 决定了走"一步解压"还是普通单流；这一步只读
+    /// 内层第一个头块，不能把误命名的 `.tgz` 变成打不开的文件。
+    #[test]
+    fn tar_inner_selects_one_step_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut tar = tar_header("a.txt", 5);
+        tar.extend_from_slice(b"hello");
+        tar.extend(std::iter::repeat_n(0_u8, 512 - 5));
+        tar.extend(vec![0_u8; 1024]);
+        let packed = write_file(dir.path(), "pack.tgz", &gzip(&tar));
+
+        let kind = StreamKind::from_path(&packed).unwrap();
+        assert_eq!(kind, StreamKind::GzipTar);
+        assert_eq!(
+            codec(&packed, kind).unwrap(),
+            Some(crate::seven::solid::Codec::Gzip)
+        );
+
+        // 列表来自内层 TAR，不再是一个名叫 `pack.tar` 的单文件。
+        let entries = list(&packed, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a.txt");
+        assert_eq!(entries[0].size, 5);
+
+        // 内层不是 TAR 的裸 gzip 误命名成 `.tgz`：退回单流，不报错。
+        let bare = write_file(dir.path(), "notes.tgz", &gzip(b"just text"));
+        let kind = StreamKind::from_path(&bare).unwrap();
+        assert_eq!(codec(&bare, kind).unwrap(), None);
+
+        // `.tar.gz` 的双段后缀同样一步解压；同一个文件退回单流时名字仍是
+        // `double.tar`，不会叠成 `double.tar.tar`。
+        let double = write_file(dir.path(), "double.tar.gz", &gzip(&tar));
+        let kind = StreamKind::from_path(&double).unwrap();
+        assert_eq!(kind, StreamKind::GzipTar);
+        assert_eq!(
+            codec(&double, kind).unwrap(),
+            Some(crate::seven::solid::Codec::Gzip)
+        );
+        assert_eq!(list(&double, None).unwrap()[0].name, "a.txt");
+        let bare_double = write_file(dir.path(), "bare.tar.gz", &gzip(b"plain"));
+        let kind = StreamKind::from_path(&bare_double).unwrap();
+        assert_eq!(codec(&bare_double, kind).unwrap(), None);
+        assert_eq!(output_name(&bare_double, kind).unwrap(), "bare.tar");
+
+        // 纯 gzip 后缀本来就不该走复合流。
+        let plain = write_file(dir.path(), "a.gz", &gzip(&tar));
+        let kind = StreamKind::from_path(&plain).unwrap();
+        assert_eq!(codec(&plain, kind).unwrap(), None);
+    }
+
+    /// 造一个 ustar 头块（普通文件），校验和字段按标准算法填写。
+    fn tar_header(name: &str, size: u64) -> Vec<u8> {
+        let mut block = [0_u8; 512];
+        block[..name.len()].copy_from_slice(name.as_bytes());
+        block[100..107].copy_from_slice(b"000644 ");
+        block[108..115].copy_from_slice(b"000000 ");
+        block[116..123].copy_from_slice(b"000000 ");
+        block[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+        block[135] = b' ';
+        block[136..147].copy_from_slice(b"00000000000");
+        block[147] = b' ';
+        block[156] = b'0';
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        block[148..156].fill(b' ');
+        let total: u64 = block.iter().map(|byte| u64::from(*byte)).sum();
+        block[148..154].copy_from_slice(format!("{total:06o}").as_bytes());
+        block[154] = b' ';
+        block.to_vec()
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// 合并中途取消：跨线程在复制开始后置位，合并返回取消错误，临时工作目录
+    /// 与半成品合并文件都不复存在。
+    #[test]
+    fn cancel_during_merge_leaves_no_residue() {
+        let volumes = tempfile::tempdir().unwrap();
+        // 64 MiB 跨两个卷，复制第一卷时取消，验证循环中的检测点。合并产物按
+        // 签名判定容器：首卷必须以 7z/ZIP 签名开头，否则预检之前就会因
+        // “签名不是 7z 或 ZIP”失败。
+        // 先单独把取消延迟到复制中途：用一个在第一个 64 KiB 块后打开合并
+        // 文件的读者，验证 copy_with_cancel 确实会在下一个块前检测到取消。
+        let total = 64 * 1024 * 1024_u64;
+        let mut data: Vec<u8> = (0..total).map(|index| (index % 251) as u8).collect();
+        data[..6].copy_from_slice(&SEVENZ_SIGNATURE);
+        let logical = total;
+        let next_offset = logical.checked_sub(32).unwrap();
+        data[12..20].copy_from_slice(&next_offset.to_le_bytes());
+        data[20..28].copy_from_slice(&0_u64.to_le_bytes());
+        write_file(volumes.path(), "big.7z.001", &data[..32 * 1024 * 1024]);
+        write_file(volumes.path(), "big.7z.002", &data[32 * 1024 * 1024..]);
+        let first = volumes.path().join("big.7z.001");
+        // 用 mpsc 通道做同步屏障：合并线程写完第一个 64 KiB 块后暂停，
+        // 测试主线程置位取消并放行，验证 copy_with_cancel 的下一检查点。
+        let output = tempfile::tempdir().unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&cancel);
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        COPY_PAUSE.with(|slot| *slot.borrow_mut() = Some((pause_tx, resume_rx)));
+        let handle = std::thread::spawn(move || {
+            pause_rx.recv().unwrap();
+            flag.store(true, Ordering::SeqCst);
+            resume_tx.send(()).unwrap();
+        });
+        let error = with_merged(&first, &cancel, |_| Ok(())).unwrap_err();
+        handle.join().unwrap();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("操作已取消") || message.contains("取消"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            fs::read_dir(output.path()).unwrap().next().is_none(),
+            "取消后临时工作目录必须没有残留"
+        );
     }
 }

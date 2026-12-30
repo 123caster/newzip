@@ -1,7 +1,9 @@
-//! 压缩包内图片查看器：白色底、蓝色强调的独立前景窗口。
+//! 压缩包内图片查看器：跟随主题调色板的独立前景窗口。
 //!
 //! 图片按 GUI 传入的过滤顺序跨目录浏览，非图片条目会被跳过；原文件字节只
 //! 在用户主动“另存”时写出，并且强制不覆盖已有文件。
+//! 所有颜色经 [`Palette`]（theme.rs）取语义槽位，深浅模式由 `theme::apply`
+//! 写入的全局 `Visuals` 决定；“适应窗口”开关同样来自 `theme::viewer_fit`。
 
 use std::collections::HashSet;
 use std::io::{Cursor, Write};
@@ -17,15 +19,7 @@ use eframe::egui::{
 use newzip::Entry;
 use zeroize::Zeroizing;
 
-const WHITE: Color32 = Color32::WHITE;
-const BORDER: Color32 = Color32::from_rgb(0xE1, 0xEA, 0xF4);
-const NAVY: Color32 = Color32::from_rgb(0x11, 0x28, 0x42);
-const MUTED: Color32 = Color32::from_rgb(0x52, 0x6A, 0x82);
-const BLUE: Color32 = Color32::from_rgb(0x12, 0x64, 0xE8);
-const SURFACE: Color32 = Color32::from_rgb(0xF6, 0xFA, 0xFF);
-const HOVER: Color32 = Color32::from_rgb(0xE8, 0xF1, 0xFE);
-const ERROR: Color32 = Color32::from_rgb(0xD9, 0x3A, 0x4E);
-const TEAL: Color32 = Color32::from_rgb(0x00, 0xA8, 0x95);
+use crate::theme::{self, Palette};
 
 /// 单个图片文件的最大解压字节数，防止压缩炸弹。
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -196,6 +190,10 @@ impl Viewer {
 
         self.ensure_load(ctx);
 
+        // 主题调色板：跟随 theme::apply 写入的全局 Visuals，深浅模式同步换色。
+        let pal = Palette::current(ctx);
+        let fit = theme::viewer_fit(ctx);
+
         let screen = ctx.content_rect();
         let panel = self.panel_rect(screen);
 
@@ -208,11 +206,8 @@ impl Viewer {
             .show(ctx, |ui| {
                 let (rect, response) =
                     ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same(0),
-                    Color32::from_rgba_unmultiplied(7, 20, 36, 132),
-                );
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(0), pal.scrim);
                 if response.clicked() {
                     outside_clicked = response
                         .interact_pointer_pos()
@@ -250,14 +245,14 @@ impl Viewer {
                 let (rect, _) = ui.allocate_exact_size(panel.size(), Sense::hover());
                 let painter = ui.painter().clone();
 
-                painter.rect_filled(rect, CornerRadius::same(16), WHITE);
+                painter.rect_filled(rect, CornerRadius::same(16), pal.bg);
                 painter.rect_stroke(
                     rect,
                     CornerRadius::same(16),
-                    Stroke::new(1.0_f32, BORDER),
+                    Stroke::new(1.0_f32, pal.border),
                     StrokeKind::Inside,
                 );
-                // 顶部蓝色细条，保持白底大图上的品牌感。
+                // 顶部强调色细条，保持大图上的品牌感。
                 painter.rect_filled(
                     Rect::from_min_size(rect.min, vec2(rect.width(), 3.0)),
                     CornerRadius {
@@ -266,12 +261,12 @@ impl Viewer {
                         sw: 0,
                         se: 0,
                     },
-                    BLUE,
+                    pal.accent,
                 );
 
-                self.paint_header(ui, &painter, panel, header, &mut header_close);
-                self.paint_canvas(ui, &painter, canvas, ctx);
-                self.paint_bar(ui, &painter, bar, ctx, &mut header_close);
+                self.paint_header(ui, &painter, panel, header, &mut header_close, &pal);
+                self.paint_canvas(ui, &painter, canvas, ctx, &pal, fit);
+                self.paint_bar(ui, &painter, bar, ctx, &mut header_close, &pal);
             });
 
         if header_close {
@@ -280,7 +275,7 @@ impl Viewer {
         }
 
         if self.password_open {
-            self.paint_password(ctx);
+            self.paint_password(ctx, &pal);
         }
 
         // 工具栏上的翻页/密码提交可能刚刚改变了目标，同一帧内尽快发起读取。
@@ -480,6 +475,7 @@ impl Viewer {
         panel: Rect,
         header: Rect,
         close: &mut bool,
+        pal: &Palette,
     ) {
         let h = header.height();
         let icon_size = (h * 0.62).clamp(18.0, 32.0).min((h - 4.0).max(8.0));
@@ -487,7 +483,7 @@ impl Viewer {
             pos2(header.left() + 16.0 + icon_size * 0.5, header.center().y),
             Vec2::splat(icon_size),
         );
-        painter.rect_filled(icon, CornerRadius::same(8), BLUE);
+        painter.rect_filled(icon, CornerRadius::same(8), pal.accent);
         let inner = icon.shrink(icon.width() * 0.24);
         painter.circle_filled(
             pos2(
@@ -495,7 +491,7 @@ impl Viewer {
                 inner.top() + inner.height() * 0.30,
             ),
             (inner.width() * 0.11).max(1.5),
-            WHITE,
+            pal.on_accent,
         );
         painter.add(Shape::convex_polygon(
             vec![
@@ -503,7 +499,7 @@ impl Viewer {
                 pos2(inner.right() - 1.0, inner.bottom() - 1.0),
                 pos2(inner.center().x + 1.0, inner.top() + inner.height() * 0.32),
             ],
-            WHITE,
+            pal.on_accent,
             Stroke::NONE,
         ));
 
@@ -517,7 +513,7 @@ impl Viewer {
             Sense::click(),
         );
         if close_response.hovered() {
-            painter.rect_filled(close_rect, CornerRadius::same(7), HOVER);
+            painter.rect_filled(close_rect, CornerRadius::same(7), pal.hover);
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if close_response.clicked() {
@@ -526,11 +522,11 @@ impl Viewer {
         let xr = close_rect.shrink(close_rect.width() * 0.30);
         painter.line_segment(
             [xr.left_top(), xr.right_bottom()],
-            Stroke::new(1.6_f32, MUTED),
+            Stroke::new(1.6_f32, pal.text_muted),
         );
         painter.line_segment(
             [xr.right_top(), xr.left_bottom()],
-            Stroke::new(1.6_f32, MUTED),
+            Stroke::new(1.6_f32, pal.text_muted),
         );
 
         let text_left = icon.right() + 11.0;
@@ -555,7 +551,7 @@ impl Viewer {
             Align2::LEFT_CENTER,
             file_name,
             FontId::proportional(title_size),
-            NAVY,
+            pal.text,
         );
 
         let detail = if let Some(image) = &self.image {
@@ -573,8 +569,17 @@ impl Viewer {
             .error
             .as_deref()
             .or(self.notice.as_deref())
-            .map(|text| (text, if self.error.is_some() { ERROR } else { TEAL }))
-            .unwrap_or((detail.as_str(), MUTED));
+            .map(|text| {
+                (
+                    text,
+                    if self.error.is_some() {
+                        pal.error
+                    } else {
+                        pal.success
+                    },
+                )
+            })
+            .unwrap_or((detail.as_str(), pal.text_muted));
         let subtitle = if dir.is_empty() {
             status.0.to_owned()
         } else if status.0 == detail.as_str() {
@@ -597,7 +602,7 @@ impl Viewer {
                 pos2(panel.left(), header.bottom() - 0.5),
                 pos2(panel.right(), header.bottom() - 0.5),
             ],
-            Stroke::new(1.0_f32, BORDER),
+            Stroke::new(1.0_f32, pal.border),
         );
     }
 
@@ -607,12 +612,14 @@ impl Viewer {
         painter: &egui::Painter,
         area: Rect,
         ctx: &egui::Context,
+        pal: &Palette,
+        fit: bool,
     ) {
-        painter.rect_filled(area, CornerRadius::same(10), SURFACE);
+        painter.rect_filled(area, CornerRadius::same(10), pal.surface);
         painter.rect_stroke(
             area,
             CornerRadius::same(10),
-            Stroke::new(1.0_f32, BORDER),
+            Stroke::new(1.0_f32, pal.border),
             StrokeKind::Inside,
         );
 
@@ -654,23 +661,24 @@ impl Viewer {
                 self.zoom.max(0.01),
                 self.pan,
                 self.rotation_q,
+                fit,
             );
         } else if self.loading {
             let center = view.center();
             let spinner = Rect::from_center_size(center - vec2(0.0, 18.0), Vec2::splat(30.0));
-            ui.put(spinner, egui::Spinner::new().size(28.0).color(BLUE));
+            ui.put(spinner, egui::Spinner::new().size(28.0).color(pal.accent));
             painter.text(
                 center + vec2(0.0, 22.0),
                 Align2::CENTER_CENTER,
                 "正在读取并解码图片…",
                 FontId::proportional(13.0),
-                MUTED,
+                pal.text_muted,
             );
         } else {
             let (text, color) = if let Some(error) = &self.error {
-                (error.as_str(), ERROR)
+                (error.as_str(), pal.error)
             } else {
-                ("没有可显示的图片", MUTED)
+                ("没有可显示的图片", pal.text_muted)
             };
             let clipped = view.shrink2(vec2(16.0, 10.0));
             painter.with_clip_rect(clipped).text(
@@ -707,6 +715,7 @@ impl Viewer {
         bar: Rect,
         ctx: &egui::Context,
         close: &mut bool,
+        pal: &Palette,
     ) {
         painter.rect_filled(
             bar,
@@ -716,14 +725,14 @@ impl Viewer {
                 sw: 16,
                 se: 16,
             },
-            Color32::from_rgb(0xF8, 0xFB, 0xFF),
+            pal.panel,
         );
         painter.line_segment(
             [
                 pos2(bar.left(), bar.top() + 0.5),
                 pos2(bar.right(), bar.top() + 0.5),
             ],
-            Stroke::new(1.0_f32, BORDER),
+            Stroke::new(1.0_f32, pal.border),
         );
 
         let inner = bar.shrink2(vec2(12.0, 6.0));
@@ -747,7 +756,7 @@ impl Viewer {
                             zoom
                         ))
                         .size(12.0)
-                        .color(MUTED),
+                        .color(pal.text_muted),
                     );
                     ui.add_space(2.0);
                 }
@@ -758,6 +767,7 @@ impl Viewer {
                     self.items.len() > 1,
                     button_h,
                     false,
+                    pal,
                 ) {
                     self.navigate(-1);
                     ctx.request_repaint();
@@ -768,22 +778,23 @@ impl Viewer {
                     self.items.len() > 1,
                     button_h,
                     false,
+                    pal,
                 ) {
                     self.navigate(1);
                     ctx.request_repaint();
                 }
-                if action_button(ui, "旋转", self.image.is_some(), button_h, false) {
+                if action_button(ui, "旋转", self.image.is_some(), button_h, false, pal) {
                     self.rotation_q = (self.rotation_q + 1) % 4;
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
                 }
-                if action_button(ui, "适应", self.image.is_some(), button_h, false) {
+                if action_button(ui, "适应", self.image.is_some(), button_h, false, pal) {
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action_button(ui, "关闭", true, button_h, true) {
+                    if action_button(ui, "关闭", true, button_h, true, pal) {
                         *close = true;
                     }
                     if action_button(
@@ -792,6 +803,7 @@ impl Viewer {
                         self.image.is_some(),
                         button_h,
                         false,
+                        pal,
                     ) {
                         self.save_original(ctx);
                     }
@@ -800,7 +812,7 @@ impl Viewer {
         });
     }
 
-    fn paint_password(&mut self, ctx: &egui::Context) {
+    fn paint_password(&mut self, ctx: &egui::Context, pal: &Palette) {
         let screen = ctx.content_rect();
         egui::Area::new(egui::Id::new("newzip_viewer_password_scrim"))
             .order(Order::Foreground)
@@ -808,10 +820,16 @@ impl Viewer {
             .movable(false)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                // 密码卡叠在查看面板上，遮罩再压暗一档。
                 ui.painter().rect_filled(
                     rect,
                     CornerRadius::same(0),
-                    Color32::from_rgba_unmultiplied(5, 15, 28, 150),
+                    Color32::from_rgba_unmultiplied(
+                        pal.scrim.r(),
+                        pal.scrim.g(),
+                        pal.scrim.b(),
+                        150,
+                    ),
                 );
             });
 
@@ -826,11 +844,11 @@ impl Viewer {
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(card.size(), Sense::hover());
                 let painter = ui.painter().clone();
-                painter.rect_filled(rect, CornerRadius::same(14), WHITE);
+                painter.rect_filled(rect, CornerRadius::same(14), pal.bg);
                 painter.rect_stroke(
                     rect,
                     CornerRadius::same(14),
-                    Stroke::new(1.0_f32, BORDER),
+                    Stroke::new(1.0_f32, pal.border),
                     StrokeKind::Inside,
                 );
                 painter.rect_filled(
@@ -841,7 +859,7 @@ impl Viewer {
                         sw: 0,
                         se: 0,
                     },
-                    BLUE,
+                    pal.accent,
                 );
 
                 let content = rect.shrink2(vec2(20.0, 16.0));
@@ -851,13 +869,13 @@ impl Viewer {
                         RichText::new("压缩包已加密")
                             .size(17.0)
                             .strong()
-                            .color(NAVY),
+                            .color(pal.text),
                     );
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new("请输入密码以读取该图片。密码只保留在本次查看期间。")
                             .size(12.0)
-                            .color(MUTED),
+                            .color(pal.text_muted),
                     );
                     ui.add_space(9.0);
                     let edit = ui.add(
@@ -873,12 +891,18 @@ impl Viewer {
                     }
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
-                        let submit =
-                            action_button(ui, "解密", !self.password_input.is_empty(), 27.0, true);
+                        let submit = action_button(
+                            ui,
+                            "解密",
+                            !self.password_input.is_empty(),
+                            27.0,
+                            true,
+                            pal,
+                        );
                         if submit {
                             self.submit_password(ctx);
                         }
-                        if action_button(ui, "取消", true, 27.0, false) {
+                        if action_button(ui, "取消", true, 27.0, false, pal) {
                             self.password_open = false;
                             self.password_input.clear();
                         }
@@ -896,7 +920,7 @@ impl Viewer {
             .get(self.current)
             .map(|item| safe_file_name(&item.name))
             .unwrap_or_else(|| "image".to_owned());
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::file_dialog()
             .set_title("另存原文件")
             .set_file_name(name)
             .save_file()
@@ -920,6 +944,9 @@ impl Viewer {
 }
 
 /// 支持的图片扩展名。大小写不敏感，条目名可带 `/` 或 `\` 目录。
+///
+/// `avif` 交给系统 WIC 解码（见 [`crate::wic`]）；系统没装 AVIF 解码器时
+/// 查看器会显示明确原因，而不是把它当作普通文件。
 pub fn supports(name: &str) -> bool {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let Some((_, extension)) = base.rsplit_once('.') else {
@@ -927,7 +954,7 @@ pub fn supports(name: &str) -> bool {
     };
     matches!(
         extension.to_ascii_lowercase().as_str(),
-        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "avif"
     )
 }
 
@@ -1025,6 +1052,17 @@ fn read_and_decode(
 }
 
 fn decode_image(bytes: &[u8]) -> Result<Decoded> {
+    // AVIF 先走系统 WIC：`image` 的 AVIF 解码要额外打包 dav1d，体积与离线构建都
+    // 不合适。识别失败（不是 AVIF）时继续走 `image` 的常规路径。
+    if crate::wic::is_avif(bytes) {
+        let (width, height, pixels) = crate::wic::decode(bytes, check_dimensions)?;
+        return Ok(Decoded {
+            width,
+            height,
+            pixels,
+        });
+    }
+
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .context("无法识别图片格式")?;
@@ -1074,6 +1112,8 @@ fn mentions_password(message: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// 绘制图片。`fit`（查看与编辑 → 图片适应窗口）开启时等比缩到视口内；
+/// 关闭时以 100% 像素大小为基准，滚轮缩放在此基础上继续生效。
 fn paint_image(
     painter: &egui::Painter,
     view: Rect,
@@ -1081,6 +1121,7 @@ fn paint_image(
     zoom: f32,
     pan: Vec2,
     rotation_q: u8,
+    fit: bool,
 ) {
     let iw = image.width as f32;
     let ih = image.height as f32;
@@ -1092,9 +1133,14 @@ fn paint_image(
     let effective_w = if turned { ih } else { iw };
     let effective_h = if turned { iw } else { ih };
 
-    let fit = ((view.width() - 16.0).max(1.0) / effective_w)
-        .min((view.height() - 16.0).max(1.0) / effective_h);
-    let scale = (fit * zoom).max(0.0001);
+    let base = if fit {
+        ((view.width() - 16.0).max(1.0) / effective_w)
+            .min((view.height() - 16.0).max(1.0) / effective_h)
+    } else {
+        // 1:1 像素：图像显示尺寸即解码尺寸（egui 点与图像像素 1:1 对齐）。
+        1.0
+    };
+    let scale = (base * zoom).max(0.0001);
     let half_w = iw * scale * 0.5;
     let half_h = ih * scale * 0.5;
 
@@ -1123,7 +1169,8 @@ fn paint_image(
                     offset.x * sin + offset.y * cos,
                 ),
             uv,
-            color: WHITE,
+            // 纹理调制色保持纯白：图片本身不随主题变色。
+            color: Color32::WHITE,
         });
     }
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -1136,21 +1183,18 @@ fn action_button(
     enabled: bool,
     height: f32,
     primary: bool,
+    pal: &Palette,
 ) -> bool {
     let (fill, stroke, text) = if primary {
-        (BLUE, Stroke::NONE, WHITE)
+        (pal.accent, Stroke::NONE, pal.on_accent)
     } else if enabled {
-        (WHITE, Stroke::new(1.0_f32, BORDER), BLUE)
+        (pal.bg, Stroke::new(1.0_f32, pal.border), pal.accent)
     } else {
-        (
-            Color32::from_rgb(0xF6, 0xF8, 0xFB),
-            Stroke::new(1.0_f32, BORDER),
-            MUTED,
-        )
+        (pal.panel, Stroke::new(1.0_f32, pal.border), pal.text_muted)
     };
     let button = egui::Button::new(RichText::new(label).size(12.0).color(text))
         .fill(if primary && !enabled {
-            Color32::from_rgb(0xA9, 0xC4, 0xEE)
+            pal.adapt(Color32::from_rgb(0xA9, 0xC4, 0xEE))
         } else {
             fill
         })
@@ -1230,6 +1274,8 @@ mod tests {
             "a.gif",
             "a.TIF",
             "a.tiff",
+            "a.avif",
+            "dir/a.AVIF",
         ] {
             assert!(supports(name), "应支持 {name}");
         }
@@ -1347,6 +1393,49 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (1, 1));
         assert_eq!(decoded.pixels.len(), 4);
         assert_eq!(&decoded.pixels[..3], &[255_u8, 0, 0]);
+    }
+
+    /// AVIF 的 `ftyp` 盒（只有盒头，没有任何图像数据）。
+    fn bare_avif() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&16_u32.to_be_bytes());
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(b"avif");
+        bytes
+    }
+
+    #[test]
+    fn avif_entries_route_to_the_system_decoder_with_a_clear_error() {
+        // 无论本机是否安装 AVIF 解码器，损坏的 AVIF 都必须给出指向 AVIF 的
+        // 明确错误，不能落到「无法识别图片格式」或被当成其他格式解码。
+        let error = match decode_image(&bare_avif()) {
+            Ok(_) => panic!("损坏的 AVIF 必须报错"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("AVIF") || message.contains("解码"),
+            "错误应说明 AVIF 解码: {message}"
+        );
+    }
+
+    #[test]
+    fn real_avif_goes_through_the_viewer_decode_path() {
+        // 真实样本只在构建目录里，缺失时跳过；样本是 4K，正好覆盖「大图」场景。
+        let Ok(bytes) = std::fs::read("target/probe-avif/Summer_Nature_4k.avif") else {
+            return;
+        };
+        match decode_image(&bytes) {
+            Ok(decoded) => {
+                assert_eq!((decoded.width, decoded.height), (3840, 2160));
+                assert_eq!(decoded.pixels.len(), 3840 * 2160 * 4);
+            }
+            Err(error) => {
+                // 系统没有 AVIF 解码器：错误必须指明这一点，而不是泛泛的失败。
+                let message = format!("{error:#}");
+                assert!(message.contains("AVIF"), "错误应指向 AVIF: {message}");
+            }
+        }
     }
 
     #[test]

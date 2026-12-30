@@ -61,6 +61,7 @@ const SOURCE_EXTENSIONS: [&str; 7] = ["zip", "z01", "z02", "z03", "001", "002", 
 const WARNING: &str = "\
 ⚠ 实验功能：仅处理本机 NTFS 上未加密、只使用「存储」或 Deflate 的 ZIP，请先完整备份原包。\n\
 支持单卷、按字节切分与传统分卷，含常见 ZIP64 与校验通过的数据描述符（普通与 ZIP64）。\n\
+不支持扩展 ZIP64 结束记录（扩展 Zip64 EOCD），也不支持 7Z/RAR 及其分卷；遇到这些情况请改用普通解压（普通解压不会删除原包）。\n\
 每个文件（可选的分块模式为每一块）写完并校验后才永久释放对应数据；全部完成后逐卷永久删除原卷（不经回收站），部分失败请按提示核对。\n\
 中途取消或出错后原包可能已无法正常使用；请原样保留全部原卷、已解文件、.newzip-part-* 与 .newzip-recovery 再选「继续」。\n\
 仍需逐次输入确认词，并核对源、卷清单与最终目标。";
@@ -326,7 +327,7 @@ impl Wizard {
             }
             Err(error) => {
                 self.volumes.clear();
-                self.volumes_error = Some(format!("{error:#}"));
+                self.volumes_error = Some(with_format_hint(&entry, format!("{error:#}")));
             }
         }
         self.clear_confirmation();
@@ -554,7 +555,7 @@ fn clear_if_current(app: &mut App, ctx: &egui::Context, volumes: &[PathBuf]) -> 
     }
     app.archive = None;
     app.files.clear();
-    app.browser = Default::default();
+    app.browser.clear_archive();
     app.prefs.codepage = 0;
     app.sync_title(ctx);
     true
@@ -770,7 +771,7 @@ fn setup_ui(app: &mut App, ctx: &egui::Context, wizard: &mut Wizard) -> bool {
     });
 
     if flags.pick_source {
-        let picked = rfd::FileDialog::new()
+        let picked = crate::file_dialog()
             .set_title("选择要省空间解压的源 ZIP 或分卷（尾卷 .zip、任意 .zNN、.zip.001 均可）")
             .add_filter("ZIP 与分卷", &SOURCE_EXTENSIONS[..])
             .add_filter("所有文件", &["*"][..])
@@ -782,7 +783,7 @@ fn setup_ui(app: &mut App, ctx: &egui::Context, wizard: &mut Wizard) -> bool {
     }
 
     if flags.pick_parent {
-        let picked = rfd::FileDialog::new()
+        let picked = crate::file_dialog()
             .set_title("选择存放输出的父文件夹（会自动新建最终子文件夹）")
             .pick_folder();
         if let Some(parent) = picked {
@@ -799,7 +800,7 @@ fn setup_ui(app: &mut App, ctx: &egui::Context, wizard: &mut Wizard) -> bool {
     }
 
     if flags.pick_target {
-        let picked = rfd::FileDialog::new()
+        let picked = crate::file_dialog()
             .set_title("选择含 .newzip-recovery 的输出目录")
             .pick_folder();
         if let Some(dir) = picked {
@@ -875,6 +876,15 @@ fn result_ui(ctx: &egui::Context, wizard: &mut Wizard) -> bool {
             close = true;
         }
     });
+
+    // 回车或 Esc 与点「关闭」等价：结果已经显示过，关闭只是继续操作。
+    if !close
+        && ctx.input(|input| {
+            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Escape)
+        })
+    {
+        close = true;
+    }
 
     !close
 }
@@ -1184,6 +1194,36 @@ fn classify_source(path: &Path) -> Option<SourceKind> {
     None
 }
 
+/// 误选 7Z/RAR（含其按字节切分的分卷）时，在原始错误末尾追加具体解释与普通
+/// 解压建议；其它格式保持错误原文不变。只按文件名判断格式，不解析错误文本。
+fn with_format_hint(path: &Path, message: String) -> String {
+    match foreign_format(path) {
+        Some(kind) => format!(
+            "{message}\n本向导只处理 ZIP 与其分卷；{kind} 是完全不同的格式，省空间解压不支持 {kind} 及其分卷。请改用普通解压（不会删除原包）：先完整解压到目标目录，确认结果无误后再自行处理原包。"
+        ),
+        None => message,
+    }
+}
+
+/// 入口文件是否属于本向导明确不支持的 7Z/RAR 家族（含 `.7z.001` 这类分卷）。
+fn foreign_format(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let shard =
+        (3..=4).contains(&extension.len()) && extension.chars().all(|digit| digit.is_ascii_digit());
+    let name = if shard {
+        path.file_stem()?.to_str()?.to_ascii_lowercase()
+    } else {
+        path.file_name()?.to_str()?.to_ascii_lowercase()
+    };
+    if name.ends_with(".7z") {
+        Some("7Z")
+    } else if name.ends_with(".rar") {
+        Some("RAR")
+    } else {
+        None
+    }
+}
+
 /// 界面上的开始条件：源、全部原卷、最终目标、分块开关、确认短语与授权快照都
 /// 满足才返回可执行参数；`approved` 直接取缓存的清单，绝不在运行时重新枚举。
 fn ready_setup(wizard: &Wizard) -> Result<Setup, String> {
@@ -1195,11 +1235,12 @@ fn ready_setup(wizard: &Wizard) -> Result<Setup, String> {
         return Err(format!("源入口不存在或不是文件：{}", entry.display()));
     }
     if classify_source(&entry).is_none() {
-        return Err(
+        return Err(with_format_hint(
+            &entry,
             "只支持 .zip、传统分卷（.zip 与 .z01/.z02…）以及按字节切分的 .zip.001/.002…；\
              .7z.001 等其它格式的分卷不接管"
                 .to_owned(),
-        );
+        ));
     }
     if let Some(error) = &wizard.volumes_error {
         return Err(format!("无法枚举原卷，未做任何改动：{error}"));
@@ -1762,6 +1803,68 @@ mod tests {
 
         std::fs::create_dir_all(dir.path().join(RECOVERY_MARKER)).unwrap();
         assert!(ensure_resume_dir(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn warning_names_unsupported_extended_zip64_eocd_and_points_to_plain_extraction() {
+        assert!(
+            WARNING.contains("扩展 ZIP64 结束记录"),
+            "WARNING 必须提前说明不支持扩展 Zip64 EOCD：{WARNING}"
+        );
+        assert!(WARNING.contains("7Z/RAR"), "{WARNING}");
+        assert!(WARNING.contains("普通解压"), "{WARNING}");
+        // 短句应排在实际回收说明之前，避免用户读到后面才发现不支持。
+        let notice = WARNING.find("扩展 ZIP64 结束记录").unwrap();
+        let reclaim = WARNING.find("写完并校验后才永久释放").unwrap();
+        assert!(notice < reclaim, "说明必须提前出现：{WARNING}");
+    }
+
+    #[test]
+    fn foreign_formats_get_an_explanation_and_a_plain_extraction_suggestion() {
+        for (name, kind) in [
+            ("a.7z", "7Z"),
+            ("a.7z.001", "7Z"),
+            ("a.7z.002", "7Z"),
+            ("包.RAR", "RAR"),
+            ("包.rar.001", "RAR"),
+        ] {
+            let path = Path::new(name);
+            let text = with_format_hint(path, "无法枚举原卷".to_owned());
+            assert!(text.starts_with("无法枚举原卷"), "原始错误必须保留：{text}");
+            assert!(text.contains(kind), "必须指明是 {kind}：{text}");
+            assert!(text.contains("普通解压"), "必须建议普通解压：{text}");
+            assert!(text.contains("不会删除原包"), "{text}");
+        }
+        // 普通 ZIP 不追加任何多余说明，错误原文原样返回。
+        for ok in ["a.zip", "a.z01", "a.zip.001"] {
+            assert_eq!(
+                with_format_hint(Path::new(ok), "原始错误".to_owned()),
+                "原始错误",
+                "ZIP 家族不应被加上格式说明：{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn picking_7z_or_rar_as_the_source_reports_the_reason_and_suggests_plain_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.7z.001", "a.rar"] {
+            let entry = dir.path().join(name);
+            std::fs::write(&entry, b"not zip").unwrap();
+            let mut wizard = Wizard::new();
+            wizard.archive = Some(entry);
+            wizard.volumes = vec![dir.path().join(name)];
+            wizard.parent = Some(dir.path().to_path_buf());
+            wizard.confirm = CONFIRM_PHRASE.to_owned();
+            wizard.authorize();
+            let reason = ready_setup(&wizard).unwrap_err();
+            assert!(reason.contains("普通解压"), "{name}：{reason}");
+            assert!(reason.contains("不会删除原包"), "{name}：{reason}");
+            assert!(
+                reason.contains("不接管"),
+                "保留原拒绝理由：{name}：{reason}"
+            );
+        }
     }
 
     #[test]

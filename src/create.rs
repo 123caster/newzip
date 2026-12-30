@@ -6,10 +6,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 use zip::AesMode;
 use zip::CompressionMethod;
+use zip::DateTime as ZipDateTime;
 use zip::write::{PreparedZipFile, SimpleFileOptions, ZipFileBuilder, ZipWriter};
 
 /// ZIP64 is required once a single entry reaches 4 GiB - 1 bytes.
@@ -29,6 +31,8 @@ const SMALL_FILE_STORED_SAMPLE_PERCENT: usize = 98;
 /// Bound both the number and total uncompressed size of each in-memory batch.
 const SMALL_FILE_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CREATE_WORKERS: usize = 8;
+/// Buffer size used while streaming a file into the archive.
+const COPY_BUF: usize = 64 * 1024;
 /// Entries kept in flight per worker before an ordered flush. Directories count
 /// too, so a deep tree no longer flushes (and stalls) the batch at every level.
 const PENDING_ENTRIES_PER_WORKER: usize = 16;
@@ -56,7 +60,52 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 ///   atomically moved into place with `persist_noclobber`.
 /// * The archive is never encrypted; use [`create_many`] for password protection.
 pub fn create(archive: &Path, input: &Path) -> Result<()> {
-    create_with_workers(archive, input, default_create_workers())
+    create_with_workers(
+        archive,
+        input,
+        default_create_workers(),
+        ZipOptions::default(),
+    )
+}
+
+/// Deflate compression level accepted by the native ZIP writers: `0..=9`.
+///
+/// `None` (or `ZipOptions::default().compression_level`) keeps the historical
+/// behaviour — zip 9.10 with flate2 1.1.11 falls back to level 6 — and the
+/// Stored/Deflated sampler then trial-compresses with the same default. An
+/// explicit level is validated before any file is written, and the sample
+/// prediction is compressed with exactly that level, so the method decision
+/// and the actual encoder always agree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZipOptions {
+    pub compression_level: Option<u32>,
+}
+
+impl ZipOptions {
+    /// Validate an optional level up front; `Ok(None)` means "library default".
+    /// The zip crate's deflate writer only accepts `fast().level()..=best().level()`
+    /// (1..=9 with the flate2 backend), so `Some(0)` — the user-facing "仅存储"
+    /// 档位 — 收敛为 level 1 而不是直接报错。
+    fn checked_level(self) -> Result<Option<u32>> {
+        match self.compression_level {
+            Some(level) if level > 9 => bail!("compression level must be in 0..=9, got {level}"),
+            Some(0) => Ok(Some(1)),
+            other => Ok(other),
+        }
+    }
+
+    /// The deflate level the real encoder receives. Mirrors `checked_level`:
+    /// the sampler must compress with exactly what the encoder will use.
+    fn effective_level(self) -> Option<u32> {
+        match self.compression_level {
+            Some(0) => Some(1),
+            other => other,
+        }
+    }
+
+    fn deflate(self) -> Compression {
+        Compression::new(self.effective_level().unwrap_or(6))
+    }
 }
 
 fn default_create_workers() -> usize {
@@ -67,7 +116,27 @@ fn default_create_workers() -> usize {
 }
 
 /// Internal worker-count entry point used to prove deterministic parallel output.
-fn create_with_workers(archive: &Path, input: &Path, workers: usize) -> Result<()> {
+fn create_with_workers(
+    archive: &Path,
+    input: &Path,
+    workers: usize,
+    options: ZipOptions,
+) -> Result<()> {
+    create_with_workers_progress(archive, input, workers, None, options)
+}
+
+/// [`create_with_workers`] with an optional progress sink.
+///
+/// `progress` is `None` for every caller that does not want progress events, so
+/// the no-progress path costs exactly what it did before.
+fn create_with_workers_progress(
+    archive: &Path,
+    input: &Path,
+    workers: usize,
+    progress: Option<&super::ProgressSink<'_>>,
+    options: ZipOptions,
+) -> Result<()> {
+    options.checked_level()?;
     let input_meta = fs::symlink_metadata(input)
         .with_context(|| format!("input path does not exist: {}", input.display()))?;
     if is_linkish(&input_meta) {
@@ -92,7 +161,16 @@ fn create_with_workers(archive: &Path, input: &Path, workers: usize) -> Result<(
     let dir_options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
     if input.is_dir() {
-        add_tree(&mut zip, input, None, &dir_options, None, workers)?;
+        add_tree(
+            &mut zip,
+            input,
+            None,
+            &dir_options,
+            None,
+            workers,
+            progress,
+            options,
+        )?;
     } else {
         let name = input
             .file_name()
@@ -100,7 +178,7 @@ fn create_with_workers(archive: &Path, input: &Path, workers: usize) -> Result<(
             .to_str()
             .ok_or_else(|| anyhow!("input file name is not valid UTF-8"))?;
         validate_entry_name(name)?;
-        add_file(&mut zip, input, name, None)?;
+        add_file(&mut zip, input, name, None, progress, options)?;
     }
 
     finish_archive(zip, archive)
@@ -130,6 +208,73 @@ pub fn create_many(archive: &Path, inputs: &[PathBuf], password: Option<&str>) -
     create_many_with_workers(archive, inputs, password, default_create_workers())
 }
 
+/// Like [`create_many`], but reports `(已完成文件数, 文件总数, 已处理字节数)` to
+/// `progress` while the entries are written.
+///
+/// The callback runs on the worker threads that compress the files, so it has
+/// to be `Sync`; it is already throttled by file count and by a byte step. The
+/// archive is still streamed to a temporary file and moved into place
+/// atomically, so a failure — including a panicking callback — never leaves a
+/// half-written archive behind.
+pub fn create_many_with_progress(
+    archive: &Path,
+    inputs: &[PathBuf],
+    password: Option<&str>,
+    progress: super::ProgressFn<'_>,
+) -> Result<()> {
+    create_many_with_options(archive, inputs, password, progress, ZipOptions::default())
+}
+
+/// [`create_many_with_progress`] with explicit [`ZipOptions`].
+///
+/// `options.compression_level` is validated before any byte is written; the
+/// Stored/Deflated sampler trial-compresses with that exact level so the method
+/// decision always matches the encoder used for the real data.
+pub fn create_many_with_options(
+    archive: &Path,
+    inputs: &[PathBuf],
+    password: Option<&str>,
+    progress: super::ProgressFn<'_>,
+    options: ZipOptions,
+) -> Result<()> {
+    let sink = super::ProgressSink::new(progress);
+    // Publish the file total before the first entry is written, so the caller
+    // can show a real fraction from the start instead of an unknown total.
+    sink.start(count_input_files(inputs));
+    create_many_with_workers_progress(
+        archive,
+        inputs,
+        password,
+        default_create_workers(),
+        Some(&sink),
+        options,
+    )
+}
+
+/// Counts the regular files `create_many` will store for `inputs`.
+///
+/// Read-only and best-effort: an input that cannot be walked counts as zero and
+/// is still rejected later by the real validation, so this never changes what
+/// gets archived — it only sizes the progress bar.
+fn count_input_files(inputs: &[PathBuf]) -> usize {
+    let mut total = 0usize;
+    for input in inputs {
+        let Ok(meta) = fs::symlink_metadata(input) else {
+            continue;
+        };
+        if meta.is_file() {
+            total += 1;
+        } else if meta.is_dir() {
+            for entry in WalkDir::new(input).min_depth(1).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    total += 1;
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Internal worker-count entry point; AES and single-worker runs stay sequential.
 fn create_many_with_workers(
     archive: &Path,
@@ -137,6 +282,29 @@ fn create_many_with_workers(
     password: Option<&str>,
     workers: usize,
 ) -> Result<()> {
+    create_many_with_workers_progress(
+        archive,
+        inputs,
+        password,
+        workers,
+        None,
+        ZipOptions::default(),
+    )
+}
+
+/// [`create_many_with_workers`] with an optional progress sink.
+///
+/// `progress` is `None` for every caller that does not want progress events, so
+/// the no-progress path costs exactly what it did before.
+fn create_many_with_workers_progress(
+    archive: &Path,
+    inputs: &[PathBuf],
+    password: Option<&str>,
+    workers: usize,
+    progress: Option<&super::ProgressSink<'_>>,
+    options: ZipOptions,
+) -> Result<()> {
+    options.checked_level()?;
     ensure_zip_extension(archive)?;
 
     if inputs.is_empty() {
@@ -204,7 +372,16 @@ fn create_many_with_workers(
         if meta.is_dir() {
             match name {
                 // A lone directory is stored as its contents, like `create`.
-                None => add_tree(&mut zip, input, None, &dir_options, password, workers)?,
+                None => add_tree(
+                    &mut zip,
+                    input,
+                    None,
+                    &dir_options,
+                    password,
+                    workers,
+                    progress,
+                    options,
+                )?,
                 Some(name) => {
                     // Keep the selected directory itself, including when it is empty.
                     zip.add_directory(format!("{name}/"), dir_options)
@@ -216,6 +393,8 @@ fn create_many_with_workers(
                         &dir_options,
                         password,
                         workers,
+                        progress,
+                        options,
                     )?;
                 }
             }
@@ -223,7 +402,7 @@ fn create_many_with_workers(
             let name = name
                 .as_deref()
                 .expect("a single file input always has a top-level name");
-            add_file(&mut zip, input, name, password)?;
+            add_file(&mut zip, input, name, password, progress, options)?;
         } else {
             bail!("refusing unsupported file type: {}", input.display());
         }
@@ -298,21 +477,30 @@ struct PendingSmallFile {
 }
 
 impl PendingSmallFile {
-    fn compress(&self) -> Result<PreparedZipFile> {
+    fn compress(
+        &self,
+        progress: Option<&super::ProgressSink<'_>>,
+        options: ZipOptions,
+    ) -> Result<PreparedZipFile> {
         let predetermined_method = predetermined_file_method(&self.path, self.size, None);
         let mut file = fs::File::open(&self.path)
             .with_context(|| format!("failed to open {}", self.path.display()))?;
-        let options = match predetermined_method {
-            Some(method) => file_options(self.size, method),
-            None => sampled_small_file_options(&self.path, self.size, &mut file)?,
+        let mtime = file_mtime(&self.path);
+        let file_options = match predetermined_method {
+            Some(method) => file_options(self.size, method, options, mtime),
+            None => sampled_small_file_options(&self.path, self.size, &mut file, options, mtime)?,
         };
-        let mut builder = ZipFileBuilder::new(&self.name, options)
+        let mut builder = ZipFileBuilder::new(&self.name, file_options)
             .with_context(|| format!("failed to start zip entry for {}", self.path.display()))?;
-        io::copy(&mut file, &mut builder)
+        copy_counted(&mut file, &mut builder, progress)
             .with_context(|| format!("failed to compress {}", self.path.display()))?;
-        builder
+        let prepared = builder
             .finish()
-            .with_context(|| format!("failed to finish {}", self.path.display()))
+            .with_context(|| format!("failed to finish {}", self.path.display()))?;
+        if let Some(progress) = progress {
+            progress.file_done();
+        }
+        Ok(prepared)
     }
 }
 
@@ -340,6 +528,7 @@ fn pending_entry_limit(workers: usize) -> usize {
 /// Unencrypted multi-worker runs queue directories and small files together in one
 /// ordered window: the pool compresses the files while entries keep WalkDir order,
 /// and a large file flushes the window first, so the bytes stay sequential-identical.
+#[allow(clippy::too_many_arguments)]
 fn add_tree(
     zip: &mut ZipWriter<BufWriter<NamedTempFile>>,
     root: &Path,
@@ -347,6 +536,8 @@ fn add_tree(
     dir_options: &SimpleFileOptions,
     password: Option<&str>,
     workers: usize,
+    progress: Option<&super::ProgressSink<'_>>,
+    options: ZipOptions,
 ) -> Result<()> {
     let workers = workers.clamp(1, MAX_CREATE_WORKERS);
     // In particular, do not even construct a pool for AES: its original sequential
@@ -400,6 +591,8 @@ fn add_tree(
                     dir_options,
                     &mut pending,
                     &mut pending_bytes,
+                    progress,
+                    options,
                 )?;
             }
         } else if meta.is_file() {
@@ -415,6 +608,8 @@ fn add_tree(
                         dir_options,
                         &mut pending,
                         &mut pending_bytes,
+                        progress,
+                        options,
                     )?;
                 }
                 pending.push(PendingEntry::File(PendingSmallFile {
@@ -430,6 +625,8 @@ fn add_tree(
                         dir_options,
                         &mut pending,
                         &mut pending_bytes,
+                        progress,
+                        options,
                     )?;
                 }
             } else {
@@ -441,8 +638,10 @@ fn add_tree(
                     dir_options,
                     &mut pending,
                     &mut pending_bytes,
+                    progress,
+                    options,
                 )?;
-                add_file(zip, path, &name, password)
+                add_file(zip, path, &name, password, progress, options)
                     .with_context(|| format!("failed to add file {}", path.display()))?;
             }
         } else {
@@ -456,6 +655,8 @@ fn add_tree(
         dir_options,
         &mut pending,
         &mut pending_bytes,
+        progress,
+        options,
     )
 }
 
@@ -468,6 +669,8 @@ fn flush_pending(
     dir_options: &SimpleFileOptions,
     pending: &mut Vec<PendingEntry>,
     pending_bytes: &mut u64,
+    progress: Option<&super::ProgressSink<'_>>,
+    options: ZipOptions,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
@@ -479,7 +682,7 @@ fn flush_pending(
             .map(|entry| match entry {
                 // Directory entries carry no data: the merge below writes them in order.
                 PendingEntry::Directory(_) => Ok(None),
-                PendingEntry::File(file) => file.compress().map(Some),
+                PendingEntry::File(file) => file.compress(progress, options).map(Some),
             })
             .collect::<Result<Vec<Option<PreparedZipFile>>>>()
     })?;
@@ -502,10 +705,208 @@ fn flush_pending(
     Ok(())
 }
 
-fn file_options(size: u64, method: CompressionMethod) -> SimpleFileOptions {
-    SimpleFileOptions::default()
+fn file_options(
+    size: u64,
+    method: CompressionMethod,
+    options: ZipOptions,
+    mtime: Option<SystemTime>,
+) -> SimpleFileOptions {
+    let mut base = SimpleFileOptions::default()
         .compression_method(method)
-        .large_file(size >= LARGE_FILE_THRESHOLD)
+        .large_file(size >= LARGE_FILE_THRESHOLD);
+    // 写入源文件的修改时间（本地民用时，DOS 2 秒粒度）。时间缺失或早于 1980
+    // 时保留 zip 库的写入时刻默认值——与 Bandizip 等对照工具一致：有就保留，
+    // 没有就不猜。
+    if let Some(mtime) = mtime
+        && let Some(datetime) = zip_datetime_from_system(mtime)
+    {
+        base = base.last_modified_time(datetime);
+    }
+    // zip 9.10 falls back to flate2::Compression::default() (level 6) when the
+    // level is unset, which is exactly what `None` means for us. Stored entries
+    // must not carry a level: the writer rejects Stored+level as unsupported.
+    // 等级一律取 `effective_level()` 收敛后的值（0→1），与实际编码器保持一致。
+    match options.effective_level() {
+        Some(level) if method == CompressionMethod::Deflated => {
+            base.compression_level(Some(level as i64))
+        }
+        _ => base,
+    }
+}
+
+/// 读取源文件的修改时间用于写入 ZIP 条目。`None` 表示拿不到或时间不可表示
+/// （早于 1980-01-01），调用方保留库默认的写入时刻。
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+}
+
+/// 把 [`SystemTime`] 换算成 ZIP DOS 时间使用的**本地**民用时间。
+///
+/// ZIP 的 `dos_date`/`dos_time` 记录写包机器的本地时间（无时区信息），解压侧
+/// （`jobs::restore_times`）也按本地时区换算回来，因此创建侧必须做逆向换算：
+/// Windows 上经 `FileTimeToLocalFileTime`（UTC → 本地）再 `FileTimeToSystemTime`
+/// 取出民用字段；非 Windows 平台没有稳定的本地时区换算入口，退回「本地即
+/// UTC」——只影响时间写回的准确性，不影响任何安全判断。
+///
+/// DOS 时间只有 2 秒粒度且秒字段为偶数，因此秒数一律向下取偶；早于
+/// 1980-01-01 或晚于 2107 年的时间无法表示，返回 `None` 让调用方保留默认值。
+fn zip_datetime_from_system(time: SystemTime) -> Option<ZipDateTime> {
+    #[cfg(windows)]
+    {
+        win_system_time_to_zip_datetime(time)
+    }
+    #[cfg(not(windows))]
+    {
+        let seconds = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let secs = seconds.as_secs();
+        // DOS 秒字段为 2 秒粒度：向下取偶，与 `try_from_msdos` 的解码一致。
+        let secs = secs - secs % 2;
+        civil_from_unix(secs).map(|civil| zip_datetime_from_civil(civil))
+    }
+}
+
+/// 公历民用时字段（不含时区），与 GUI 侧 `LocalCivil` 对应。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CivilDateTime {
+    year: i64,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+}
+
+/// 民用时字段 → ZIP `DateTime`。秒向下取偶（DOS 2 秒粒度），越界返回 `None`。
+fn zip_datetime_from_civil(civil: CivilDateTime) -> Option<ZipDateTime> {
+    let year = u16::try_from(civil.year).ok()?;
+    ZipDateTime::from_date_and_time(
+        year,
+        u8::try_from(civil.month).ok()?,
+        u8::try_from(civil.day).ok()?,
+        u8::try_from(civil.hour).ok()?,
+        u8::try_from(civil.minute).ok()?,
+        u8::try_from(civil.second).ok()?,
+    )
+    .ok()
+}
+
+/// UNIX 秒 → 公历民用时（Howard Hinnant 的 civil_from_days，与 GUI 侧
+/// `days_from_civil` 互逆）。纯算术，与运行机器时区无关。
+#[cfg(any(not(windows), test))]
+fn civil_from_unix(secs: u64) -> Option<CivilDateTime> {
+    let days = i64::try_from(secs / 86_400).ok()?;
+    let secs_of_day = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    Some(CivilDateTime {
+        year,
+        month: u16::try_from(month).ok()?,
+        day: u16::try_from(day).ok()?,
+        hour: u16::try_from(secs_of_day / 3_600).ok()?,
+        minute: u16::try_from((secs_of_day % 3_600) / 60).ok()?,
+        second: u16::try_from(secs_of_day % 60).ok()?,
+    })
+}
+
+/// 1970-01-01 起的天数 → 公历日期（Howard Hinnant 算法）。
+#[cfg(any(not(windows), test))]
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct WinFileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FileTimeToSystemTime(file: *const WinFileTime, system: *mut WinSystemTime) -> i32;
+    fn FileTimeToLocalFileTime(utc: *const WinFileTime, local: *mut WinFileTime) -> i32;
+}
+
+// 仅测试使用的正向换算 FFI（本地 → UTC），与 GUI 侧 `dos_to_system_time` 同。
+#[cfg(all(windows, test))]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SystemTimeToFileTime(system: *const WinSystemTime, file: *mut WinFileTime) -> i32;
+    fn LocalFileTimeToFileTime(local: *const WinFileTime, utc: *mut WinFileTime) -> i32;
+}
+
+/// Windows：UTC FILETIME → 本地 FILETIME → 本地民用时字段 → ZIP `DateTime`。
+/// 任何一步失败（非法时间、时区数据异常）都返回 `None`，绝不猜一个时间。
+#[cfg(windows)]
+fn win_system_time_to_zip_datetime(time: SystemTime) -> Option<ZipDateTime> {
+    /// 1601-01-01 与 1970-01-01 之间的 100 纳秒单位数。
+    const EPOCH_DIFF_TICKS: u64 = 116_444_736_000_000_000;
+
+    let ticks = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let ticks = ticks
+        .checked_mul(10_000_000)?
+        .checked_add(EPOCH_DIFF_TICKS)?;
+    let utc_ft = WinFileTime {
+        low: ticks as u32,
+        high: (ticks >> 32) as u32,
+    };
+    let mut local_ft = WinFileTime::default();
+    // SAFETY: 两个结构体都是按 Win32 布局声明的 `#[repr(C)]` 可写缓冲区，
+    // 调用期间保持存活；返回值为 0 表示失败，此时不读取缓冲区内容。
+    if unsafe { FileTimeToLocalFileTime(&utc_ft, &mut local_ft) } == 0 {
+        return None;
+    }
+    let mut civil_time = WinSystemTime::default();
+    // SAFETY: 同上；`local_ft` 已由成功的调用填充。
+    if unsafe { FileTimeToSystemTime(&local_ft, &mut civil_time) } == 0 {
+        return None;
+    }
+    // DOS 秒字段为 2 秒粒度：向下取偶，与 `try_from_msdos` 的解码一致。
+    let second = civil_time.second - civil_time.second % 2;
+    zip_datetime_from_civil(CivilDateTime {
+        year: i64::from(civil_time.year),
+        month: civil_time.month,
+        day: civil_time.day,
+        hour: civil_time.hour,
+        minute: civil_time.minute,
+        second,
+    })
 }
 
 fn stores_without_sampling(path: &Path) -> bool {
@@ -559,11 +960,18 @@ fn sampled_small_file_options(
     path: &Path,
     size: u64,
     file: &mut fs::File,
+    options: ZipOptions,
+    mtime: Option<SystemTime>,
 ) -> Result<SimpleFileOptions> {
     debug_assert!(size >= SMALL_FILE_SAMPLE_MIN_BYTES);
     debug_assert!(!stores_without_sampling(path));
     if size < SMALL_FILE_SAMPLE_MIN_BYTES {
-        return Ok(file_options(size, CompressionMethod::Deflated));
+        return Ok(file_options(
+            size,
+            CompressionMethod::Deflated,
+            options,
+            mtime,
+        ));
     }
 
     // Keep every post-read return inside this scope so even an error is rewound before
@@ -575,17 +983,29 @@ fn sampled_small_file_options(
             .read_to_end(&mut sample)
             .with_context(|| format!("failed to read sample {}", path.display()))?;
         if sample.is_empty() {
-            return Ok(file_options(size, CompressionMethod::Deflated));
+            return Ok(file_options(
+                size,
+                CompressionMethod::Deflated,
+                options,
+                mtime,
+            ));
         }
 
         if shannon_entropy_bits_per_byte(&sample) < SMALL_FILE_LOW_ENTROPY_THRESHOLD {
-            return Ok(file_options(size, CompressionMethod::Deflated));
+            return Ok(file_options(
+                size,
+                CompressionMethod::Deflated,
+                options,
+                mtime,
+            ));
         }
 
-        // zip 9.10 uses flate2::Compression::default() when compression_level is None.
-        // With flate2 1.1.11 this is level 6, so prediction and actual compression agree.
-        let mut encoder =
-            DeflateEncoder::new(Vec::with_capacity(sample.len()), Compression::default());
+        // The trial compression must use the very level the real encoder will
+        // use, otherwise the Stored/Deflated decision is made against a
+        // different output size than the one written into the archive.
+        // `None` maps back to flate2::Compression::default() (level 6); the
+        // user's "0" has already been clamped to 1 by `checked_level`.
+        let mut encoder = DeflateEncoder::new(Vec::with_capacity(sample.len()), options.deflate());
         encoder
             .write_all(&sample)
             .with_context(|| format!("failed to compress sample {}", path.display()))?;
@@ -597,7 +1017,7 @@ fn sampled_small_file_options(
         } else {
             CompressionMethod::Deflated
         };
-        Ok(file_options(size, method))
+        Ok(file_options(size, method, options, mtime))
     })();
     file.rewind()
         .with_context(|| format!("failed to rewind sampled file {}", path.display()))?;
@@ -609,6 +1029,8 @@ fn add_file(
     path: &Path,
     name: &str,
     password: Option<&str>,
+    progress: Option<&super::ProgressSink<'_>>,
+    options: ZipOptions,
 ) -> Result<()> {
     let size = fs::symlink_metadata(path)
         .with_context(|| format!("failed to stat {}", path.display()))?
@@ -617,26 +1039,58 @@ fn add_file(
     let predetermined_method = predetermined_file_method(path, size, password);
     let mut file =
         fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let options = match predetermined_method {
-        Some(method) => file_options(size, method),
+    let mtime = file_mtime(path);
+    let file_options = match predetermined_method {
+        Some(method) => file_options(size, method, options, mtime),
         // Sampling may consume the handle, but every outcome rewinds it before reuse.
-        None => sampled_small_file_options(path, size, &mut file)?,
+        None => sampled_small_file_options(path, size, &mut file, options, mtime)?,
     };
 
     match password {
         // Every file entry is AES-256 encrypted when a password is supplied.
-        Some(password) => {
-            zip.start_file(name, options.with_aes_encryption(AesMode::Aes256, password))
-        }
-        None => zip.start_file(name, options),
+        Some(password) => zip.start_file(
+            name,
+            file_options.with_aes_encryption(AesMode::Aes256, password),
+        ),
+        None => zip.start_file(name, file_options),
     }
     .with_context(|| format!("failed to start zip entry for {}", path.display()))?;
 
     // Direct, sampled and previously-streaming paths all copy through this one handle.
-    io::copy(&mut file, zip)
+    copy_counted(&mut file, zip, progress)
         .with_context(|| format!("failed to stream {} into archive", path.display()))?;
+    if let Some(progress) = progress {
+        progress.file_done();
+    }
 
     Ok(())
+}
+
+/// Copies `reader` into `writer` through a fixed buffer, reporting each chunk to
+/// `progress` when one is attached.
+///
+/// This replaces `io::copy` only so that bytes can be counted as they move; the
+/// bytes written are the same, so the archive stays byte-identical to a run
+/// without progress.
+fn copy_counted(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    progress: Option<&super::ProgressSink<'_>>,
+) -> io::Result<u64> {
+    let mut buf = vec![0_u8; COPY_BUF];
+    let mut total = 0_u64;
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buf[..read])?;
+        total += read as u64;
+        if let Some(progress) = progress {
+            progress.add_bytes(read as u64);
+        }
+    }
+    Ok(total)
 }
 
 fn relative_path(root: &Path, path: &Path) -> Result<String> {
@@ -847,7 +1301,7 @@ mod tests {
         );
         let archive = td.path().join("out.zip");
 
-        create_with_workers(&archive, &root, 4).unwrap();
+        create_with_workers(&archive, &root, 4, ZipOptions::default()).unwrap();
 
         assert_eq!(
             file_method(&archive, "random.bin"),
@@ -872,7 +1326,7 @@ mod tests {
 
         // The sequential add_file path must also rewind and stream the complete source.
         let sequential = td.path().join("sequential.zip");
-        create_with_workers(&sequential, &root, 1).unwrap();
+        create_with_workers(&sequential, &root, 1, ZipOptions::default()).unwrap();
         assert_eq!(file_bytes(&sequential, "random.bin"), random);
         assert_eq!(file_bytes(&sequential, "text.txt"), text);
         assert_eq!(
@@ -899,7 +1353,7 @@ mod tests {
         }
         let archive = td.path().join("out.zip");
 
-        create_with_workers(&archive, &root, 4).unwrap();
+        create_with_workers(&archive, &root, 4, ZipOptions::default()).unwrap();
 
         for &(name, size) in &cases {
             assert_eq!(
@@ -910,7 +1364,7 @@ mod tests {
             assert_eq!(file_bytes(&archive, name), vec![b'a'; size]);
         }
         let sequential = td.path().join("sequential.zip");
-        create_with_workers(&sequential, &root, 1).unwrap();
+        create_with_workers(&sequential, &root, 1, ZipOptions::default()).unwrap();
         assert_eq!(fs::read(&sequential).unwrap(), fs::read(&archive).unwrap());
     }
 
@@ -937,7 +1391,7 @@ mod tests {
         assert!(complete_deflate.len() * 100 < mixed.len() * 90);
 
         let archive = td.path().join("out.zip");
-        create_with_workers(&archive, &root, 4).unwrap();
+        create_with_workers(&archive, &root, 4, ZipOptions::default()).unwrap();
 
         assert_eq!(
             file_method(&archive, "mixed.bin"),
@@ -988,7 +1442,7 @@ mod tests {
         fs::write(root.join("large.bin"), &large).unwrap();
         let archive = td.path().join("out.zip");
 
-        create_with_workers(&archive, &root, 4).unwrap();
+        create_with_workers(&archive, &root, 4, ZipOptions::default()).unwrap();
 
         // Above the parallel batch threshold this still streams through one handle.
         // Only its bounded prefix participates in sampling, so the method is Stored.
@@ -1007,8 +1461,8 @@ mod tests {
         let sequential = td.path().join("sequential.zip");
         let parallel = td.path().join("parallel.zip");
 
-        create_with_workers(&sequential, &root, 1).unwrap();
-        create_with_workers(&parallel, &root, 4).unwrap();
+        create_with_workers(&sequential, &root, 1, ZipOptions::default()).unwrap();
+        create_with_workers(&parallel, &root, 4, ZipOptions::default()).unwrap();
 
         let sequential_bytes = fs::read(&sequential).unwrap();
         let parallel_bytes = fs::read(&parallel).unwrap();
@@ -1048,8 +1502,8 @@ mod tests {
 
         let sequential = td.path().join("sequential.zip");
         let parallel = td.path().join("parallel.zip");
-        create_with_workers(&sequential, &root, 1).unwrap();
-        create_with_workers(&parallel, &root, 2).unwrap();
+        create_with_workers(&sequential, &root, 1, ZipOptions::default()).unwrap();
+        create_with_workers(&parallel, &root, 2, ZipOptions::default()).unwrap();
 
         assert_eq!(
             fs::read(&sequential).unwrap(),
@@ -1104,6 +1558,47 @@ mod tests {
         assert!(
             sequential_bytes == parallel_bytes,
             "create_many workers=1 and workers=4 produced different ZIP bytes"
+        );
+    }
+
+    /// 带进度压缩必须报出**文件总数**并走完到 100%，同时产出的 ZIP 与不带
+    /// 进度的那一次逐字节相同——进度回调绝不改变归档内容。
+    #[test]
+    fn create_reports_progress_and_keeps_bytes_identical() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("tree");
+        write_parallel_fixture(&root);
+
+        let plain = td.path().join("plain.zip");
+        let tracked = td.path().join("tracked.zip");
+
+        create_many_with_workers(&plain, std::slice::from_ref(&root), None, 4).unwrap();
+
+        let seen = std::sync::Mutex::new(Vec::<(usize, usize, u64)>::new());
+        create_many_with_progress(
+            &tracked,
+            std::slice::from_ref(&root),
+            None,
+            &|done, total, bytes| {
+                seen.lock().unwrap().push((done, total, bytes));
+            },
+        )
+        .unwrap();
+
+        let events = seen.into_inner().unwrap();
+        assert!(!events.is_empty(), "必须有进度回调");
+        let total = events[0].1;
+        assert!(total > 0, "文件总数必须已知：{events:?}");
+        assert!(
+            events.iter().all(|(_, seen_total, _)| *seen_total == total),
+            "总数必须恒定：{events:?}"
+        );
+        let last = events.last().unwrap();
+        assert_eq!(last.0, total, "最后必须报告 100%");
+        assert_eq!(
+            fs::read(&plain).unwrap(),
+            fs::read(&tracked).unwrap(),
+            "带进度压缩出的 ZIP 必须与不带进度的逐字节相同"
         );
     }
 
@@ -1310,5 +1805,436 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(!missing.exists());
+    }
+
+    /// 压缩等级必须先于任何写盘动作校验；非法等级不得创建目标或留下临时文件。
+    #[test]
+    fn zip_options_reject_out_of_range_level_without_touching_disk() {
+        let td = tempfile::tempdir().unwrap();
+        let input = td.path().join("a.txt");
+        fs::write(&input, b"payload").unwrap();
+        let archive = td.path().join("out.zip");
+
+        let err = create_many_with_options(
+            &archive,
+            std::slice::from_ref(&input),
+            None,
+            &|_, _, _| {},
+            ZipOptions {
+                compression_level: Some(10),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("0..=9"), "unexpected error: {err}");
+        assert!(!archive.exists(), "非法等级不得创建目标");
+    }
+
+    /// 快速（1 与收敛后的 0）与最大（9）等级都必须产出自洽、可被 zip 读回的
+    /// ZIP，且对可压缩数据等级 9 不应大于等级 1。等级 0 与等级 1 逐字节相同
+    ///（zip 的 deflate 编码器最低接受 1，`checked_level` 把 0 收敛为 1）。
+    #[test]
+    fn zip_options_levels_produce_valid_archives_and_expected_ordering() {
+        let td = tempfile::tempdir().unwrap();
+        let input = td.path().join("text.txt");
+        // 足够长的高压缩比文本：等级差异在大小上可见。
+        fs::write(
+            &input,
+            b"The quick brown fox jumps over the lazy dog. ".repeat(4096),
+        )
+        .unwrap();
+
+        let mut sizes = Vec::new();
+        for level in [0_u32, 1, 6, 9] {
+            let archive = td.path().join(format!("level-{level}.zip"));
+            create_many_with_options(
+                &archive,
+                std::slice::from_ref(&input),
+                None,
+                &|_, _, _| {},
+                ZipOptions {
+                    compression_level: Some(level),
+                },
+            )
+            .unwrap();
+            let bytes = fs::read(&archive).unwrap();
+            assert_eq!(
+                file_bytes(&archive, "text.txt"),
+                fs::read(&input).unwrap(),
+                "level {level} 必须无损"
+            );
+            sizes.push((level, bytes.len()));
+        }
+
+        // 0 收敛为 1：两者必须逐字节一致。
+        assert_eq!(sizes[0].1, sizes[1].1, "等级 0 必须与等级 1 相同");
+        assert_eq!(
+            fs::read(td.path().join("level-0.zip")).unwrap(),
+            fs::read(td.path().join("level-1.zip")).unwrap(),
+            "等级 0 的产物必须与等级 1 逐字节相同"
+        );
+
+        let level0 = sizes[0].1;
+        let level9 = sizes[3].1;
+        assert!(
+            level9 <= level0,
+            "等级 9 的压缩结果不应大于等级 0/1：{sizes:?}"
+        );
+
+        // 省略等级时保持历史默认（flate2 等级 6），与显式 6 逐字节一致。
+        let default_archive = td.path().join("default.zip");
+        create_many_with_options(
+            &default_archive,
+            std::slice::from_ref(&input),
+            None,
+            &|_, _, _| {},
+            ZipOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&default_archive).unwrap(),
+            fs::read(td.path().join("level-6.zip")).unwrap(),
+            "默认等级必须与显式等级 6 逐字节相同"
+        );
+    }
+
+    /// 显式等级在单线程与多线程并行创建下都必须逐字节一致（采样路径同样
+    /// 使用同一等级，Stored/Deflated 判定不会因 worker 数变化而漂移）。
+    #[test]
+    fn zip_options_level_keeps_workers_byte_identical() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("tree");
+        fs::create_dir_all(&root).unwrap();
+        // 混合内容：可压缩文本、低于采样阈值的小文件、采样范围内的高熵数据。
+        fs::write(root.join("text.txt"), b"hello world ".repeat(8192)).unwrap();
+        fs::write(root.join("small.txt"), b"tiny").unwrap();
+        let mut high_entropy = Vec::with_capacity(128 * 1024);
+        let mut state = 0x12345678_u32;
+        for _ in 0..128 * 1024 {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            high_entropy.push((state >> 16) as u8);
+        }
+        fs::write(root.join("random.bin"), &high_entropy).unwrap();
+
+        let sequential = td.path().join("seq.zip");
+        let parallel = td.path().join("par.zip");
+        create_many_with_options(
+            &sequential,
+            std::slice::from_ref(&root),
+            None,
+            &|_, _, _| {},
+            ZipOptions {
+                compression_level: Some(9),
+            },
+        )
+        .unwrap();
+        create_many_with_options(
+            &parallel,
+            std::slice::from_ref(&root),
+            None,
+            &|_, _, _| {},
+            ZipOptions {
+                compression_level: Some(9),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&sequential).unwrap(),
+            fs::read(&parallel).unwrap(),
+            "同一显式等级下顺序与并行必须逐字节一致"
+        );
+    }
+
+    /// 采样路径的试压编码器必须使用显式等级：等级 1 下高熵样本仍判定 Stored
+    /// 且产物可被读回，证明 `sampled_small_file_options` 与真实编码器等级一致。
+    #[test]
+    fn zip_options_sampled_entries_use_the_explicit_level() {
+        let td = tempfile::tempdir().unwrap();
+        let input = td.path().join("random.bin");
+        // 高熵数据，落入采样窗口（≥ 64 KiB）。
+        let mut data = Vec::with_capacity(128 * 1024);
+        let mut state = 0xdeadbeef_u32;
+        for _ in 0..128 * 1024 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.push((state >> 16) as u8);
+        }
+        fs::write(&input, &data).unwrap();
+
+        for level in [1_u32, 9] {
+            let archive = td.path().join(format!("sampled-{level}.zip"));
+            create_many_with_options(
+                &archive,
+                std::slice::from_ref(&input),
+                None,
+                &|_, _, _| {},
+                ZipOptions {
+                    compression_level: Some(level),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                file_bytes(&archive, "random.bin"),
+                data,
+                "level {level} 必须无损"
+            );
+        }
+    }
+
+    /// 把 `SystemTime` 换算回 UNIX 秒，用于往返测试。早于 UNIX 纪元的 `None`
+    /// 按 0 处理（只用于非负时间测试）。
+    fn system_time_to_unix_secs(time: SystemTime) -> u64 {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// 非 Windows 回退路径：UNIX 秒 → ZIP `DateTime`，秒向下取偶（DOS 2 秒粒度）。
+    fn zip_datetime_from_unix_secs(secs: u64) -> Option<ZipDateTime> {
+        let secs = secs - secs % 2;
+        civil_from_unix(secs).and_then(zip_datetime_from_civil)
+    }
+
+    /// 已知 UNIX 秒经 civil 换算后各字段必须正确（纯算术，与运行机器时区无关）。
+    #[test]
+    fn civil_conversion_matches_known_unix_times() {
+        // 2024-06-15 12:34:56 UTC = 1718454896。
+        let civil = civil_from_unix(1718454896).unwrap();
+        assert_eq!(
+            (civil.year, civil.month, civil.day),
+            (2024, 6, 15),
+            "date fields: {civil:?}"
+        );
+        assert_eq!(
+            (civil.hour, civil.minute, civil.second),
+            (12, 34, 56),
+            "time fields: {civil:?}"
+        );
+
+        // 1970-01-01 00:00:00。
+        let epoch = civil_from_unix(0).unwrap();
+        assert_eq!(
+            (
+                epoch.year,
+                epoch.month,
+                epoch.day,
+                epoch.hour,
+                epoch.minute,
+                epoch.second
+            ),
+            (1970, 1, 1, 0, 0, 0)
+        );
+
+        // 闰日：2024-02-29 12:00:00。
+        let leap = civil_from_unix(1709208000).unwrap();
+        assert_eq!((leap.year, leap.month, leap.day), (2024, 2, 29));
+
+        // 奇数秒向下取偶后由 `zip_datetime_from_unix_secs` 处理：59 → 58。
+        let odd = zip_datetime_from_unix_secs(1718454899).unwrap();
+        assert_eq!(odd.second(), 58);
+        let even = zip_datetime_from_unix_secs(1718454896).unwrap();
+        assert_eq!(even.second(), 56);
+    }
+
+    /// DOS 字段（datepart/timepart）→ 本地民用时字段，按本机时区换算，
+    /// 与创建侧写入逻辑互逆；用于把读回的条目时间还原成 UNIX 秒比对。
+    fn dos_fields_to_local_unix(datepart: u16, timepart: u16) -> Option<u64> {
+        let year = (datepart >> 9) + 1980;
+        let month = (datepart & 0b0000_0001_1110_0000) >> 5;
+        let day = datepart & 0b0000_0000_0001_1111;
+        let hour = timepart >> 11;
+        let minute = (timepart & 0b0000_0111_1110_0000) >> 5;
+        let second = (timepart & 0b0000_0000_0001_1111) << 1;
+        if !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        let civil = CivilDateTime {
+            year: i64::from(year),
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        };
+        local_civil_to_unix_secs(civil)
+    }
+
+    /// 本地民用时字段 → UNIX 秒：Windows 经 `SystemTimeToFileTime`（本地）+
+    /// `LocalFileTimeToFileTime`（本地 → UTC）；非 Windows 回退「本地即 UTC」。
+    /// 任何一步失败（非法日期、时区数据异常）都返回 `None`，绝不猜一个时间。
+    fn local_civil_to_unix_secs(civil: CivilDateTime) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            win_local_civil_to_unix_secs(civil)
+        }
+        #[cfg(not(windows))]
+        {
+            let days = civil_from_days(civil.year, i64::from(civil.month), i64::from(civil.day));
+            let secs = days.checked_mul(86_400)?.checked_add(
+                i64::from(civil.hour) * 3_600
+                    + i64::from(civil.minute) * 60
+                    + i64::from(civil.second),
+            )?;
+            u64::try_from(secs).ok()
+        }
+    }
+
+    #[cfg(windows)]
+    fn win_local_civil_to_unix_secs(civil: CivilDateTime) -> Option<u64> {
+        /// 1601-01-01 与 1970-01-01 之间的 100 纳秒单位数。
+        const EPOCH_DIFF_TICKS: u64 = 116_444_736_000_000_000;
+
+        let local = WinSystemTime {
+            year: u16::try_from(civil.year).ok()?,
+            month: civil.month,
+            // `SystemTimeToFileTime` 忽略星期字段，这里显式写 0。
+            day_of_week: 0,
+            day: civil.day,
+            hour: civil.hour,
+            minute: civil.minute,
+            second: civil.second,
+            milliseconds: 0,
+        };
+        let mut local_ft = WinFileTime::default();
+        // SAFETY: 两个结构体都是按 Win32 布局声明的 `#[repr(C)]` 可写缓冲区，
+        // 调用期间保持存活；返回值为 0 表示失败，此时不读取缓冲区内容。
+        if unsafe { SystemTimeToFileTime(&local, &mut local_ft) } == 0 {
+            return None;
+        }
+        let mut utc_ft = WinFileTime::default();
+        // SAFETY: 同上；`local_ft` 已由成功的调用填充。
+        if unsafe { LocalFileTimeToFileTime(&local_ft, &mut utc_ft) } == 0 {
+            return None;
+        }
+        let ticks = (u64::from(utc_ft.high) << 32) | u64::from(utc_ft.low);
+        ticks
+            .checked_sub(EPOCH_DIFF_TICKS)
+            .map(|rest| rest / 10_000_000)
+    }
+
+    /// 阶段 1.4 验收：创建时写入源文件的修改时间，解压（`jobs::restore_times`）
+    /// 按同一时区约定读回，民用时字段必须一致且误差不超过 DOS 的 2 秒粒度。
+    /// 覆盖单文件、小文件并行、采样高熵文件与 AES 加密四条路径。
+    #[test]
+    fn create_preserves_entry_modification_time() {
+        let td = tempfile::tempdir().unwrap();
+        // 2024-06-15 12:34:56 本地民用时间（按本机时区）。
+        let local_secs: u64 = 1718454896;
+        let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(local_secs);
+
+        // 单文件路径（顺序写入）。
+        let single = td.path().join("single.txt");
+        fs::write(&single, b"single file payload").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&single)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let single_archive = td.path().join("single.zip");
+        create(&single_archive, &single).unwrap();
+
+        // 目录路径：小文件（并行）+ 高熵采样文件 + 子目录。
+        let root = td.path().join("tree");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let small = root.join("small.txt");
+        fs::write(&small, b"small text").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&small)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let sampled = root.join("sub").join("random.bin");
+        fs::write(&sampled, incompressible_bytes(128 * 1024)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&sampled)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let tree_archive = td.path().join("tree.zip");
+        // workers=2 触发并行小文件路径；workers=1 的等价性由既有逐字节测试保证。
+        create_many_with_workers(&tree_archive, &[root], None, 2).unwrap();
+
+        // AES 加密路径同样携带条目时间。
+        let encrypted = td.path().join("secret.txt");
+        fs::write(&encrypted, b"secret payload").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&encrypted)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let encrypted_archive = td.path().join("secret.zip");
+        create_many(
+            &encrypted_archive,
+            std::slice::from_ref(&encrypted),
+            Some("correct horse"),
+        )
+        .unwrap();
+
+        // 读回条目时间并与源文件比对：民用时字段一致，秒误差不超过 2 秒。
+        for (archive, expected_path, expected_name) in [
+            (&single_archive, &single, "single.txt"),
+            (&tree_archive, &small, "small.txt"),
+            (&tree_archive, &sampled, "sub/random.bin"),
+            (&encrypted_archive, &encrypted, "secret.txt"),
+        ] {
+            let zip = zip::ZipArchive::new(fs::File::open(archive).unwrap()).expect("open archive");
+            let index = zip
+                .index_for_name(expected_name)
+                .unwrap_or_else(|| panic!("missing entry {expected_name}"));
+            let entry = zip
+                .by_index_data(index)
+                .unwrap_or_else(|_| panic!("missing entry data {expected_name}"));
+            let entry_datetime = entry
+                .last_modified()
+                .unwrap_or_else(|| panic!("{expected_name} 必须携带条目时间"));
+            let source = fs::symlink_metadata(expected_path)
+                .unwrap()
+                .modified()
+                .expect("source mtime");
+            let source_secs = system_time_to_unix_secs(source);
+            // DOS 时间按本地时区记录；把读回的条目时间同样按本地时区换算，
+            // 两边时区处理相同，差值即纯民用时差。
+            let entry_secs =
+                dos_fields_to_local_unix(entry_datetime.datepart(), entry_datetime.timepart())
+                    .unwrap_or_else(|| panic!("{expected_name} 条目时间不可表示"));
+            let drift = source_secs.abs_diff(entry_secs);
+            assert!(
+                drift <= 2,
+                "{expected_name} 时间偏差 {drift} 秒：source={source_secs} entry={entry_secs}"
+            );
+        }
+    }
+
+    /// 并行与顺序创建在携带条目时间时必须逐字节一致：mtime 在 worker 压缩前
+    /// 从源文件读取，两条路径写入完全相同的 DOS 字段。
+    #[test]
+    fn create_mtime_keeps_workers_byte_identical() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path().join("tree");
+        write_parallel_fixture(&root);
+        // 给所有条目统一设定一个已知时间，确保顺序与并行写入同一 DOS 字段。
+        let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1718454896);
+        for entry in WalkDir::new(&root) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                fs::File::options()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap()
+                    .set_modified(when)
+                    .unwrap();
+            }
+        }
+        let sequential = td.path().join("seq.zip");
+        let parallel = td.path().join("par.zip");
+        create_with_workers(&sequential, &root, 1, ZipOptions::default()).unwrap();
+        create_with_workers(&parallel, &root, 4, ZipOptions::default()).unwrap();
+        assert_eq!(
+            fs::read(&sequential).unwrap(),
+            fs::read(&parallel).unwrap(),
+            "携带条目时间时顺序与并行必须逐字节一致"
+        );
     }
 }

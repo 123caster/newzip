@@ -1,29 +1,130 @@
+pub mod amsi;
+pub mod capabilities;
+mod classic;
 mod codepage;
+mod convert;
 mod create;
 pub mod edit;
 mod extract;
+pub mod nested;
 mod other;
 pub mod projection;
 #[cfg(all(windows, feature = "gui"))]
 pub mod reclaim;
+pub mod repair;
+mod schedule;
 mod seven;
 pub mod sfx;
+mod smart;
+pub mod split;
+mod tarstream;
+mod zipx;
+pub mod zone;
 
-pub use codepage::list_codepage;
-pub use create::{create, create_many};
+pub use capabilities::{
+    Format, auto_open, format_from_extension, is_supported_read, is_unsupported_extension,
+    single_only, supports_amsi, supports_classic_split, supports_edit, supports_level,
+    supports_password, supports_repair, supports_solid, supports_split, supports_verify,
+    validate_create_plan, validate_edit, validate_repair,
+};
+
+pub use codepage::{AutoListing, list_auto_codepage, list_codepage};
+pub use create::{
+    ZipOptions, create, create_many, create_many_with_options, create_many_with_progress,
+};
 // 同时导出带密码、单条目变体（均在 extract 模块中实现）；list / extract /
 // test / extract_selected 由本模块的轻量包装函数提供，以便先按格式选路
 // （其它格式 → 7z/RAR/TAR/ISO/CAB → ZIP）再分派。
-pub use extract::{extract_zip, read_zip, stream_zip, test_zip};
+pub use classic::{ClassicReport, create_zip_classic, create_zip_classic_with_options};
+pub use convert::{ConversionReport, convert_to_zip, convertible_source};
+pub use extract::{extract_zip, extract_zip_with_progress, read_zip, stream_zip, test_zip};
+pub use repair::{RepairReport, repair_zip};
 pub use sfx::create_sfx;
+pub use smart::smart_destination;
+pub use split::{SplitReport, VolumeStream, create_zip_split, create_zip_split_with_options};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Instant,
 };
 use zip::ZipArchive;
+
+/// 进度回调签名：`(已完成文件数, 文件总数, 已处理字节数)`。
+///
+/// 回调会在多个工作线程上并发调用，因此必须 `Sync`；库内部已经按文件数与
+/// 字节数节流，调用方不必再去抖动。文件总数为 `0` 表示该格式无法提供
+/// 文件级进度（例如交给外部引擎的 7z/RAR），界面应按不确定进度显示。
+pub type ProgressFn<'a> = &'a (dyn Fn(usize, usize, u64) + Sync);
+
+/// 字节数每前进这么多才回调一次，避免大文件按 64 KiB 缓冲刷爆通道。
+const PROGRESS_BYTE_STEP: u64 = 32 * 1024 * 1024;
+
+/// 跨线程共享的进度计数器。
+///
+/// 解压与压缩都在 rayon 工作线程里并行写数据，所以计数必须是原子的；
+/// 这里只做累加与节流，真正的界面更新由调用方的回调负责。
+pub(crate) struct ProgressSink<'a> {
+    callback: ProgressFn<'a>,
+    files_total: AtomicUsize,
+    files_done: AtomicUsize,
+    bytes_done: AtomicU64,
+    next_byte_report: AtomicU64,
+}
+
+impl<'a> ProgressSink<'a> {
+    pub(crate) fn new(callback: ProgressFn<'a>) -> Self {
+        Self {
+            callback,
+            files_total: AtomicUsize::new(0),
+            files_done: AtomicUsize::new(0),
+            bytes_done: AtomicU64::new(0),
+            next_byte_report: AtomicU64::new(PROGRESS_BYTE_STEP),
+        }
+    }
+
+    /// 任务开始时公布文件总数，并立即回调一次 `(0, 总数, 0)`。
+    pub(crate) fn start(&self, files_total: usize) {
+        self.files_total.store(files_total, Ordering::Relaxed);
+        self.report();
+    }
+
+    /// 一个文件已经完整写入。
+    pub(crate) fn file_done(&self) {
+        self.files_done.fetch_add(1, Ordering::Relaxed);
+        self.report();
+    }
+
+    /// 又有 `count` 字节落盘；只有跨过一个字节台阶时才回调。
+    pub(crate) fn add_bytes(&self, count: u64) {
+        let now = self.bytes_done.fetch_add(count, Ordering::Relaxed) + count;
+        let next = self.next_byte_report.load(Ordering::Relaxed);
+        if now >= next
+            && self
+                .next_byte_report
+                .compare_exchange(
+                    next,
+                    now + PROGRESS_BYTE_STEP,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.report();
+        }
+    }
+
+    fn report(&self) {
+        (self.callback)(
+            self.files_done.load(Ordering::Relaxed),
+            self.files_total.load(Ordering::Relaxed),
+            self.bytes_done.load(Ordering::Relaxed),
+        );
+    }
+}
 
 /// 7z 文件签名：`7z¼¯'␜`。
 const SEVENZ_SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
@@ -44,14 +145,62 @@ const USTAR_MAGIC: [u8; 5] = *b"ustar";
 const VOLUME_DESCRIPTOR_OFFSET: u64 = 0x8001;
 /// 卷描述符标识：ISO9660 `CD001`，UDF `BEA01`/`NSR02`/`NSR03`/`TEA01`。
 const VOLUME_DESCRIPTOR_IDS: [[u8; 5]; 5] = [*b"CD001", *b"BEA01", *b"NSR02", *b"NSR03", *b"TEA01"];
+/// LZH/LHA level-0 头：随包 7z 26.06 的识别规则实测为「偏移 2 是 `-`、偏移 3
+/// 是小写 `l`、偏移 6 是 `-`」，即五个字符的方法串首尾与第二字节（`-lh5-`、
+/// `-lz5-`、`-lhd-`、`-l00-` 都命中，`-LZ5-`、`-lh0x`、`-a---` 都不命中）。
+/// 偏移 4/5 不限制：真实归档里既可能是 `h`/`z`/`d`/`-`。前两个字节是头长度
+/// 与头部校验和，取值不限；头部结构与 CRC 仍由引擎校验。
+const LZH_HEADER_MIN: usize = 7;
 
-#[derive(Debug, Clone)]
+/// 文件头是否看起来是 LZH/LHA 的 level-0 方法头。
+fn head_is_lzh(head: &[u8]) -> bool {
+    head.len() >= LZH_HEADER_MIN && head[2] == b'-' && head[3] == b'l' && head[6] == b'-'
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub size: u64,
     pub compressed_size: u64,
     pub method: String,
     pub is_dir: bool,
+}
+
+/// [`Entry`] 只读视图所需的字段；GUI 浏览、嵌套层栈都按它保存快照。
+///
+/// 这是 [`Entry`] 的完整快照：返回上一层时 GUI 直接恢复，不重新读盘，
+/// 因此压缩尺寸与压缩方式也必须一并保留，绝不能只留名称与大小。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryRef {
+    pub name: String,
+    pub size: u64,
+    pub compressed_size: u64,
+    pub method: String,
+    pub is_dir: bool,
+}
+
+impl From<&Entry> for EntryRef {
+    fn from(entry: &Entry) -> Self {
+        Self {
+            name: entry.name.clone(),
+            size: entry.size,
+            compressed_size: entry.compressed_size,
+            method: entry.method.clone(),
+            is_dir: entry.is_dir,
+        }
+    }
+}
+
+impl From<&EntryRef> for Entry {
+    fn from(entry: &EntryRef) -> Self {
+        Self {
+            name: entry.name.clone(),
+            size: entry.size,
+            compressed_size: entry.compressed_size,
+            method: entry.method.clone(),
+            is_dir: entry.is_dir,
+        }
+    }
 }
 
 /// 读取 `file` 开头至多 `want` 字节（文件可能更短）。
@@ -201,6 +350,11 @@ fn is_seven_container(archive: &Path) -> Result<bool> {
     }
     let mut file = File::open(archive)?;
     let head = read_head(&mut file, 512)?;
+    // LZH 没有 `PK` 签名，头两个字节是头长度，第三字节起是方法串；在 `PK`
+    // 判断之前识别，避免被当成「任意文件」交给 ZIP 解析器。
+    if head_is_lzh(&head) {
+        return Ok(true);
+    }
     if head.starts_with(b"PK") {
         return Ok(false);
     }
@@ -257,11 +411,24 @@ fn list_zip(archive: &Path) -> Result<Vec<Entry>> {
             name: file.name()?.into_owned(),
             size: file.size(),
             compressed_size: file.compressed_size(),
-            method: format!("{:?}", file.compression()),
+            method: zipx::method_label(file.compression()),
             is_dir: file.is_dir(),
         });
     }
     Ok(entries)
+}
+
+/// 逐条报告 ZIP 条目是否加密（顺序与 [`list`] 完全一致）。
+///
+/// 只读中央目录，不解压任何数据，也不需要密码；非 ZIP、分卷或读取失败一律
+/// 返回错误，调用方应按「无法确认」处理，绝不当作未加密。
+pub fn zip_encryption_flags(archive: &Path) -> Result<Vec<bool>> {
+    let zip = ZipArchive::new(File::open(archive)?)?;
+    let mut flags = Vec::with_capacity(zip.len());
+    for index in 0..zip.len() {
+        flags.push(zip.by_index_data(index)?.encrypted());
+    }
+    Ok(flags)
 }
 
 /// 解压压缩包到目标目录，自动按格式分派（`other` → 7z/RAR/TAR/ISO/CAB → ZIP）。
@@ -286,12 +453,33 @@ pub fn extract_with_password(
     jobs: usize,
     password: Option<&str>,
 ) -> Result<()> {
+    extract_with_password_progress(archive, dest, jobs, password, &|_, _, _| {})
+}
+
+/// 与 [`extract_with_password`] 完全相同，只是把进度交给 `progress`。
+///
+/// ZIP 走原生路径，回调会给出**包内文件级**进度：`(已完成文件数, 文件总数,
+/// 已处理字节数)`，在多个工作线程上并发调用。7z/RAR/TAR/ISO/CAB 交给随包
+/// 引擎或流式合并，无法在不改动引擎的前提下给出文件级数字，因此只在开始时
+/// 回调一次 `(0, 0, 0)`，界面应把「文件总数为 0」当作不确定进度显示。
+///
+/// 回调只报告进度，不影响结果：解压仍然先完整校验、再在暂存目录写入并逐条
+/// 校验、最后原子改名，失败不会留下半成品目标目录。
+pub fn extract_with_password_progress(
+    archive: &Path,
+    dest: &Path,
+    jobs: usize,
+    password: Option<&str>,
+    progress: ProgressFn<'_>,
+) -> Result<()> {
     let archive = normalize_legacy_rar(archive)?;
     let archive = archive.as_path();
     if other::handles(archive) {
+        progress(0, 0, 0);
         return other::extract(archive, dest, password);
     }
     if is_seven_container(archive)? {
+        progress(0, 0, 0);
         // 有密码时走 `_pw` 入口，交给随包引擎解密。
         return if password.is_some() {
             seven::extract_pw(archive, dest, password)
@@ -299,12 +487,102 @@ pub fn extract_with_password(
             seven::extract(archive, dest)
         };
     }
-    if password.is_none() {
-        // 无密码时复用 extract 模块的 ZIP 入口，保持旧行为不变。
-        extract::extract(archive, dest, jobs)
-    } else {
-        extract_zip(archive, dest, jobs, password)
+    extract_zip_with_progress(archive, dest, jobs, password, progress)
+}
+
+/// 解压压缩包并返回单行 JSON 统计信息。
+///
+/// 格式分流与 [`extract_with_password_progress`] 完全一致。ZIP 使用带性能分析的
+/// 原生入口；其余格式沿用旧接口，仅记录外部引擎与总耗时。
+pub fn extract_with_stats(
+    archive: &Path,
+    dest: &Path,
+    jobs: usize,
+    password: Option<&str>,
+    balanced: bool,
+    auto: bool,
+) -> Result<String> {
+    let archive = normalize_legacy_rar(archive)?;
+    let archive = archive.as_path();
+    if other::handles(archive) {
+        let start = Instant::now();
+        other::extract(archive, dest, password)?;
+        return Ok(format!(
+            "{{\"engine\":\"other\",\"total_us\":{}}}",
+            start.elapsed().as_micros()
+        ));
     }
+    if is_seven_container(archive)? {
+        let start = Instant::now();
+        if password.is_some() {
+            seven::extract_pw(archive, dest, password)?;
+        } else {
+            seven::extract(archive, dest)?;
+        }
+        return Ok(format!(
+            "{{\"engine\":\"external\",\"total_us\":{}}}",
+            start.elapsed().as_micros()
+        ));
+    }
+    extract::extract_zip_profiled(
+        archive,
+        dest,
+        jobs,
+        password,
+        &|_, _, _| {},
+        balanced,
+        auto,
+        &extract::NO_CANCEL,
+    )
+}
+
+/// 可中途取消的解压入口，供界面「取消」按钮使用。
+///
+/// 格式分流与其它入口一致：`other` 支持的格式、7z/RAR/TAR/ISO/CAB 交给随包
+/// 引擎，只在开始前检测一次 `cancel`（外部引擎无法中断）；ZIP 走原生并行
+/// 路径，`mode` 选择调度：`count` 为等长连续分组（旧行为），`balanced` 为
+/// 按大小均衡分组，`auto` 由声明大小推导并发数并隐含 `balanced`。
+///
+/// `progress` 与 [`extract_with_password_progress`] 相同，报告
+/// `(已完成文件数, 文件总数, 已处理字节数)`；文件总数 `0` 表示不确定进度。
+/// 取消在工作线程每个文件开始前与每次 `write_all` 前检测，改名发布前再检测
+/// 一次；取消返回错误并自动删除暂存目录，绝不留下半成品目标目录。
+pub fn extract_controlled(
+    archive: &Path,
+    dest: &Path,
+    jobs: usize,
+    password: Option<&str>,
+    progress: ProgressFn<'_>,
+    mode: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let (balanced, auto) = match mode {
+        "count" => (false, false),
+        "balanced" => (true, false),
+        "auto" => (false, true),
+        other => bail!("未知的解压调度模式 {other:?}，仅支持 count/balanced/auto"),
+    };
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!("解压已取消");
+    }
+    let archive = normalize_legacy_rar(archive)?;
+    let archive = archive.as_path();
+    if other::handles(archive) {
+        progress(0, 0, 0);
+        return other::extract_cancelable(archive, dest, password, cancel);
+    }
+    if is_seven_container(archive)? {
+        progress(0, 0, 0);
+        return if password.is_some() {
+            seven::extract_pw(archive, dest, password)
+        } else {
+            seven::extract(archive, dest)
+        };
+    }
+    extract::extract_zip_profiled(
+        archive, dest, jobs, password, progress, balanced, auto, cancel,
+    )
+    .map(|_| ())
 }
 
 /// 校验压缩包完整性；`password` 仅用于需要密码的条目。
@@ -385,6 +663,28 @@ pub fn extract_selected(
         return seven::extract_selected(archive, expected, indices, dest, password);
     }
     extract::extract_selected(archive, expected, indices, dest, password)
+}
+
+/// 与 [`extract_selected`] 完全相同，只是把进度交给 `progress`。
+///
+/// ZIP 走原生路径，回调给出**所选文件**的进度：`(已完成文件数, 文件总数,
+/// 已处理字节数)`。7z/RAR 等交给随包引擎的格式只在开始时回调一次
+/// `(0, 0, 0)`，界面应把「文件总数为 0」当作不确定进度显示。
+pub fn extract_selected_with_progress(
+    archive: &Path,
+    expected: &[Entry],
+    indices: &[usize],
+    dest: &Path,
+    password: Option<&str>,
+    progress: ProgressFn<'_>,
+) -> Result<()> {
+    let archive = normalize_legacy_rar(archive)?;
+    let archive = archive.as_path();
+    if other::handles(archive) {
+        progress(0, 0, 0);
+        return other::selected(archive, expected, indices, dest, password);
+    }
+    extract::extract_selected_with_progress(archive, expected, indices, dest, password, progress)
 }
 
 /// 判断压缩包是否为固实（solid）归档。
@@ -847,5 +1147,171 @@ mod tests {
         let first = PathBuf::from(dir).join("test_rar_multivolume_single_file.part1.rar");
         assert!(first.is_file(), "缺少样例 {}", first.display());
         assert_eq!(archive_footprint(&first).unwrap(), (20432, 3));
+    }
+
+    /// 一个被随包 7z 26.06 接受的 level-0 `-lh0-` 头：长度、头部校验和、方法
+    /// 串、压缩/原始大小、时间、属性、级别、名称长度、名称、CRC16，以及归档
+    /// 结束字节。校验和是「长度字段之后、数据之前」的字节之和模 256——实测
+    /// 缺它 7z 会直接报 `Is not archive`。
+    fn lzh_level0(name: &str, data: &[u8], crc16: u16) -> Vec<u8> {
+        let name = name.as_bytes();
+        let mut body = Vec::new();
+        body.extend_from_slice(b"-lh0-");
+        body.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(&0x2000_0000_u32.to_le_bytes());
+        body.push(0x20); // MS-DOS 只读 + 普通文件
+        body.push(0); // level 0
+        body.push(u8::try_from(name.len()).unwrap());
+        body.extend_from_slice(name);
+        body.extend_from_slice(&crc16.to_le_bytes());
+        let sum = body.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
+        let mut out = Vec::new();
+        out.push(u8::try_from(body.len()).unwrap());
+        out.push(sum);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(data);
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn lzh_signature_is_recognised_at_offset_two() {
+        assert!(head_is_lzh(b"\x1b\xa2-lh0-\x05"));
+        assert!(head_is_lzh(b"\x1b\xa2-lz5-\x05"));
+        assert!(head_is_lzh(b"\x04\x00-lhd-"));
+        assert!(head_is_lzh(b"\x04\x00-l---"));
+        // 少于 6 字节、偏移不对、大写方法名、方法串不完整都不算 LZH——
+        // 随包 7z 26.06 对同样内容的 `-LZ5-`、`-lh0x` 也不识别。
+        assert!(!head_is_lzh(b"-lh0-"));
+        assert!(!head_is_lzh(b"PK\x03\x04-lh0-"));
+        assert!(!head_is_lzh(b"\x1b\xa2-LZ5-"));
+        assert!(!head_is_lzh(b"\x1b\xa2-lz5x"));
+        assert!(!head_is_lzh(b"\x17-l"));
+    }
+
+    #[test]
+    fn lzh_files_route_to_the_engine_and_other_garbage_does_not() {
+        let td = tempfile::tempdir().unwrap();
+        let lzh = td.path().join("a.lzh");
+        std::fs::write(&lzh, lzh_level0("a.txt", b"hello", 0x34D2)).unwrap();
+        assert!(is_seven_container(&lzh).unwrap());
+
+        // 扩展名是 .lzh 但内容不是 LZH，仍按普通文件交给 ZIP 解析器。
+        let fake = td.path().join("fake.lzh");
+        std::fs::write(&fake, b"not an archive at all").unwrap();
+        assert!(!is_seven_container(&fake).unwrap());
+
+        // ZIP 即便改名 .lzh 也按 ZIP 处理。
+        let source = td.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a.txt"), b"zip payload").unwrap();
+        let zip = td.path().join("real.zip");
+        create(&zip, &source).unwrap();
+        let renamed = td.path().join("renamed.lzh");
+        std::fs::copy(&zip, &renamed).unwrap();
+        assert!(!is_seven_container(&renamed).unwrap());
+    }
+
+    #[test]
+    fn zipx_methods_list_extract_and_keep_their_labels() {
+        use zip::CompressionMethod;
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let payload = b"the quick brown fox jumps over the lazy dog";
+        for (method, label) in [
+            (CompressionMethod::Bzip2, "Bzip2"),
+            (CompressionMethod::Xz, "Xz"),
+            (CompressionMethod::Zstd, "Zstd"),
+            (CompressionMethod::Ppmd, "Ppmd"),
+        ] {
+            let td = tempfile::tempdir().unwrap();
+            let archive = td.path().join("x.zipx");
+            let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+            let options = SimpleFileOptions::default().compression_method(method);
+            zip.start_file("a.txt", options).unwrap();
+            zip.write_all(payload).unwrap();
+            zip.finish().unwrap();
+
+            let entries = list(&archive).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].method, label);
+            assert_eq!(entries[0].size, payload.len() as u64);
+
+            let dest = td.path().join("out");
+            extract(&archive, &dest, 1).unwrap();
+            assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), payload);
+            test(&archive).unwrap();
+        }
+    }
+
+    /// 方法 1（Shrink）没有解码器：列表照常显示，解压在写盘之前就拒绝并指出
+    /// 编号与名称。
+    #[test]
+    fn undecodable_zip_method_is_rejected_before_any_write() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("shrink.zip");
+        std::fs::write(&archive, unsupported_method_zip("a.txt", 1)).unwrap();
+
+        let entries = list(&archive).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].method, "Shrink（不支持）");
+
+        let dest = td.path().join("out");
+        let error = extract(&archive, &dest, 1).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains('1'), "错误缺少方法编号: {text}");
+        assert!(text.contains("Shrink"), "错误缺少方法名称: {text}");
+        assert!(!dest.exists(), "拒绝后不应创建目标目录");
+    }
+
+    /// 单条目手的 ZIP：本地头与中央目录的方法字段由调用方指定，数据原样存放。
+    fn unsupported_method_zip(name: &str, method: u16) -> Vec<u8> {
+        let name = name.as_bytes();
+        let data = b"data";
+        let mut out = Vec::new();
+        let local_offset = 0_u32;
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        let cd_start = out.len();
+        out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&local_offset.to_le_bytes());
+        out.extend_from_slice(name);
+        let cd_size = out.len() - cd_start;
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(cd_size).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(cd_start).unwrap().to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
     }
 }

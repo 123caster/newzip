@@ -40,8 +40,7 @@ const ERROR_BG: Color32 = Color32::from_rgb(0xFD, 0xF2, 0xF3);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const TRAY_SIZE: f32 = 32.0;
-const TRAY_RADIUS: f32 = 7.0;
+const TRAY_SIZE: u32 = 32;
 /// 助手 stderr 最多保留的字节数，避免异常输出撑大内存。
 const HELPER_STDERR_LIMIT: usize = 2 * 1024;
 /// 助手错误行必须以该前缀开头，否则视为未受信输出而不显示。
@@ -985,63 +984,18 @@ fn frame_hwnd(frame: &eframe::Frame) -> Option<isize> {
 
 fn build_tray_icon() -> Result<tray_icon::Icon, String> {
     let rgba = tray_rgba();
-    tray_icon::Icon::from_rgba(rgba, TRAY_SIZE as u32, TRAY_SIZE as u32)
+    tray_icon::Icon::from_rgba(rgba, TRAY_SIZE, TRAY_SIZE)
         .map_err(|error| format!("托盘图标无效：{error:?}"))
 }
 
-/// 32×32 手绘托盘图标：蓝白圆角方块 + 白色播放三角。
 fn tray_rgba() -> Vec<u8> {
-    let size = TRAY_SIZE as usize;
-    let mut pixels = vec![0_u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            if !inside_round_rect(px, py, 1.0, 1.0, 31.0, 31.0, TRAY_RADIUS) {
-                continue;
-            }
-
-            let t = ((py - 1.0) / 30.0).clamp(0.0, 1.0);
-            let mut color = mix_rgb((0x12, 0x64, 0xE8), (0x0B, 0x3F, 0xA8), t);
-            if point_in_triangle((px, py), (11.5, 9.0), (24.5, 16.0), (11.5, 23.0)) {
-                color = (0xFF, 0xFF, 0xFF);
-            }
-            let offset = (y * size + x) * 4;
-            pixels[offset] = color.0;
-            pixels[offset + 1] = color.1;
-            pixels[offset + 2] = color.2;
-            pixels[offset + 3] = 0xFF;
-        }
-    }
-    pixels
-}
-
-fn inside_round_rect(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> bool {
-    let cx = (x0 + x1) * 0.5;
-    let cy = (y0 + y1) * 0.5;
-    let half_w = (x1 - x0) * 0.5;
-    let half_h = (y1 - y0) * 0.5;
-    let dx = ((px - cx).abs() - (half_w - radius)).max(0.0);
-    let dy = ((py - cy).abs() - (half_h - radius)).max(0.0);
-    dx * dx + dy * dy <= radius * radius
-}
-
-fn point_in_triangle(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
-    let d1 = edge(p, a, b);
-    let d2 = edge(p, b, c);
-    let d3 = edge(p, c, a);
-    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_neg && has_pos)
-}
-
-fn edge(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    (p.0 - b.0) * (a.1 - b.1) - (a.0 - b.0) * (p.1 - b.1)
-}
-
-fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
-    let channel = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    (channel(a.0, b.0), channel(a.1, b.1), channel(a.2, b.2))
+    image::imageops::resize(
+        crate::art::app_icon(),
+        TRAY_SIZE,
+        TRAY_SIZE,
+        image::imageops::FilterType::Lanczos3,
+    )
+    .into_raw()
 }
 
 fn render_loading(ctx: &egui::Context, archive: Option<&Path>) -> Action {
@@ -1594,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_icon_is_hand_drawn_rgba() {
+    fn tray_icon_uses_newzip_logo() {
         let pixels = tray_rgba();
         assert_eq!(pixels.len(), 32 * 32 * 4);
         assert!(
@@ -1602,7 +1556,7 @@ mod tests {
             "角上应透明"
         );
         let center = (16 * 32 + 16) * 4;
-        assert_eq!(pixels[center + 3], 0xFF, "中心应不透明");
+        assert!(pixels[center + 3] > 240, "中心应不透明");
         assert!(build_tray_icon().is_ok());
     }
 }

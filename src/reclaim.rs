@@ -20,6 +20,7 @@
 //! The legacy [`run`] entry point refuses more than the single `.zip` the user
 //! originally selected, so no unreviewed volume can ever be deleted.
 
+mod capacity;
 mod chunks;
 mod classic;
 mod descriptor;
@@ -408,6 +409,12 @@ fn fresh_run<R: Read + Seek>(
             return Err(error).with_context(|| format!("检查目标目录 {} 失败", dest.display()));
         }
     }
+    capacity::preflight(source, plan, parent, &parent_lock, cancel).with_context(|| {
+        format!(
+            "首次省空间解压的可用空间预检失败（目标 {} 尚未创建，源卷未释放）",
+            dest.display()
+        )
+    })?;
     fs::create_dir(dest).with_context(|| format!("创建目标目录 {} 失败", dest.display()))?;
     let target_lock =
         ntfs::lock_dir(dest).with_context(|| format!("锁定目标目录 {} 失败", dest.display()))?;

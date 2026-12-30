@@ -252,3 +252,120 @@ fn extract_rejects_file_prefix_conflicts_in_both_orders() {
         );
     }
 }
+
+#[test]
+fn scan_entries_reports_each_file_and_counts_skips() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    write_zip(
+        &d.join("plain.zip"),
+        &[
+            ("a.txt", b"alpha payload".as_slice()),
+            ("b.txt", b"beta payload".as_slice()),
+        ],
+    );
+
+    // 逐项扫描：每个文件一行，最后一行汇总必须写明「所有文件条目均已送检」。
+    let out = expect_ok(d, &["scan", "plain.zip", "--entries", "--stats"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("a.txt"), "{stderr}");
+    assert!(stderr.contains("b.txt"), "{stderr}");
+    assert!(stderr.contains("共 2 个文件条目"), "{stderr}");
+    assert!(stderr.contains("\"mode\":\"scan-entries\""), "{stderr}");
+
+    // 没有任何文件条目可选时，「--entry-max 0」本身必须是参数错误。
+    expect_fail(d, &["scan", "plain.zip", "--entries", "--entry-max", "0"]);
+}
+
+/// 总量预算触顶：报告必须写明提前停止，且状态不能是 clean。
+#[test]
+fn scan_entries_stops_at_the_total_budget() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    // 1.5 MiB 的条目配 1 MiB 总量：第一个条目就超过总量，直接停止。
+    let payload = vec![b'a'; 1536 * 1024];
+    write_zip(&d.join("large.zip"), &[("large.bin", payload.as_slice())]);
+
+    let out = expect_ok(
+        d,
+        &[
+            "scan",
+            "large.zip",
+            "--entries",
+            "--entry-max",
+            "4",
+            "--entry-total",
+            "1",
+            "--stats",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("提前停止"), "{stderr}");
+    assert!(stderr.contains("不能据此认为整包干净"), "{stderr}");
+    assert!(stderr.contains("\"complete\":false"), "{stderr}");
+    assert!(!stderr.contains("\"status\":\"clean\""), "{stderr}");
+}
+
+#[test]
+fn scan_entries_reports_a_complete_clean_archive() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    write_zip(&d.join("plain.zip"), &[("a.txt", b"alpha".as_slice())]);
+
+    // 未加密的包逐项扫描不应出现任何跳过项。
+    let out = expect_ok(d, &["scan", "plain.zip", "--entries"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("未检出\t"), "{stderr}");
+    assert!(!stderr.contains("跳过\t"), "{stderr}");
+    assert!(stderr.contains("跳过 0"), "{stderr}");
+    assert!(stderr.contains("所有文件条目均已送检"), "{stderr}");
+}
+
+/// 加密条目在无密码时记「跳过」而不是「未检出」，且退出码仍是 0（跳过不是错误）。
+#[test]
+fn scan_entries_marks_encrypted_entries_as_skipped() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let path = d.join("secret.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default()
+        .with_aes_encryption(zip::AesMode::Aes256, "entry-scan-password");
+    writer.start_file("secret.txt", options).unwrap();
+    writer.write_all(b"top secret").unwrap();
+    writer.finish().unwrap();
+
+    let out = expect_ok(d, &["scan", "secret.zip", "--entries"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("跳过"), "{stderr}");
+    assert!(stderr.contains("无法解出"), "{stderr}");
+    assert!(stderr.contains("不能据此认为整包干净"), "{stderr}");
+    assert!(
+        !stderr.contains("未检出\t"),
+        "加密条目不得显示成未检出: {stderr}"
+    );
+}
+
+#[test]
+fn convert_refuses_plain_zip_sources() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    write_zip(&d.join("plain.zip"), &[("a.txt", b"alpha")]);
+
+    // 已经是普通 ZIP：不需要转换，退出非 0 且不落盘。
+    let out = expect_fail(d, &["convert", "plain.zip", "out.zip"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("已经是普通 ZIP"), "{stderr}");
+    assert!(!d.join("out.zip").exists());
+}
+
+#[test]
+fn convert_missing_source_fails_before_output() {
+    // 真实转换需要能读取 7Z/RAR/TAR 的随包引擎；这里只验证「源包不存在」
+    // 这类与引擎无关的失败在写盘前发生。需要引擎的往返见 verification 记录。
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let out = expect_fail(d, &["convert", "missing.7z", "out.zip"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("源包"), "{stderr}");
+    assert!(!d.join("out.zip").exists());
+}

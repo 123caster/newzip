@@ -30,6 +30,90 @@ const SUPPORTED_CODEPAGES: [u32; 14] = [
 #[cfg(not(windows))]
 const CP_UTF8: u32 = 65001;
 
+/// 自动识别结果：实际采用的代码页（`0` 表示沿用默认列表）与仅供浏览的条目。
+#[derive(Debug)]
+pub struct AutoListing {
+    /// 实际使用的代码页；`0` 表示默认列表，其余为 `SUPPORTED_CODEPAGES` 中的值。
+    pub codepage: u32,
+    /// 仅供浏览的条目，顺序与中央目录一致。
+    pub entries: Vec<crate::Entry>,
+}
+
+/// ZIP 中央目录里的一个条目的原始名称与元数据。
+struct RawEntry {
+    raw: Vec<u8>,
+    /// zip crate 默认解码出的名称；解码失败时为 `None`。
+    default_name: Option<String>,
+    size: u64,
+    compressed_size: u64,
+    method: String,
+    is_dir: bool,
+}
+
+/// 打开 ZIP：只读中央目录，不解压任何条目数据。
+fn open_zip(archive: &Path) -> Result<ZipArchive<File>> {
+    let file = File::open(archive).with_context(|| format!("打开 {} 失败", archive.display()))?;
+    ZipArchive::new(file).with_context(|| format!("读取 ZIP {} 失败", archive.display()))
+}
+
+/// 一次读取全部原始名称与元数据，之后的判定、解码都基于这份快照，避免重复开档。
+fn read_raw(zip: &ZipArchive<File>, archive: &Path) -> Result<Vec<RawEntry>> {
+    let mut raws = Vec::with_capacity(zip.len());
+    for index in 0..zip.len() {
+        let data = zip
+            .by_index_data(index)
+            .with_context(|| format!("读取 {} 的第 {index} 个条目失败", archive.display()))?;
+        raws.push(RawEntry {
+            // 原始字节：名称可能是 GBK、Shift-JIS 等，不能先交给 zip 的默认解码。
+            raw: data.name_raw().to_vec(),
+            default_name: data.name().ok().map(|name| name.into_owned()),
+            size: data.size(),
+            compressed_size: data.compressed_size(),
+            method: crate::zipx::method_label(data.compression()),
+            is_dir: data.is_dir(),
+        });
+    }
+    Ok(raws)
+}
+
+/// 把解码后的名称组装成浏览列表，并强制走路径安全与大小写不敏感重名检查。
+///
+/// 显示名同样要过写盘预检：危险路径在这里就不能通过，之后即使有人拿这份列表
+/// 去解压，也会被同一套规则拦下。
+fn assemble(
+    archive: &Path,
+    raws: &[RawEntry],
+    label: &str,
+    mut name_of: impl FnMut(&RawEntry) -> Result<String>,
+) -> Result<Vec<crate::Entry>> {
+    let mut entries: Vec<crate::Entry> = Vec::with_capacity(raws.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(raws.len());
+    for (index, raw) in raws.iter().enumerate() {
+        let name = name_of(raw).with_context(|| {
+            format!(
+                "解码 {} 的第 {index} 个条目名失败（{label}）",
+                archive.display()
+            )
+        })?;
+        crate::safe_path(&name)
+            .with_context(|| format!("不安全条目名 {name:?}（{label}，{}）", archive.display()))?;
+        if !seen.insert(name.to_lowercase()) {
+            bail!(
+                "{label} 解码后出现重名条目 {name:?}（{}），拒绝以此列表写盘",
+                archive.display()
+            );
+        }
+        entries.push(crate::Entry {
+            name,
+            size: raw.size,
+            compressed_size: raw.compressed_size,
+            method: raw.method.clone(),
+            is_dir: raw.is_dir,
+        });
+    }
+    Ok(entries)
+}
+
 /// 按代码页 `cp` 列出 ZIP 条目，名称仅供浏览。
 ///
 /// `cp == 0` 直接沿用 [`crate::list`] 的默认结果（7z/RAR 也照常处理）；其他
@@ -56,42 +140,191 @@ pub fn list_codepage(archive: &Path, cp: u32) -> Result<Vec<crate::Entry>> {
         );
     }
 
-    let file = File::open(archive).with_context(|| format!("打开 {} 失败", archive.display()))?;
-    let zip =
-        ZipArchive::new(file).with_context(|| format!("读取 ZIP {} 失败", archive.display()))?;
+    let zip = open_zip(archive)?;
+    let raws = read_raw(&zip, archive)?;
+    let label = format!("代码页 {cp}");
+    assemble(archive, &raws, &label, |raw| decode_checked(&raw.raw, cp))
+}
 
-    let mut entries: Vec<crate::Entry> = Vec::with_capacity(zip.len());
-    let mut seen: HashSet<String> = HashSet::with_capacity(zip.len());
-    for index in 0..zip.len() {
-        let data = zip
-            .by_index_data(index)
-            .with_context(|| format!("读取 {} 的第 {index} 个条目失败", archive.display()))?;
-        // 原始字节：名称可能是 GBK、Shift-JIS 等，不能先交给 zip 的默认解码。
-        let name = decode_checked(data.name_raw(), cp)
-            .with_context(|| format!("解码 {} 的第 {index} 个条目名失败", archive.display()))?;
-        // 显示名同样要过写盘预检：危险路径在这里就不能通过，之后即使有人拿
-        // 这份列表去解压，也会被同一套规则拦下。
-        crate::safe_path(&name).with_context(|| {
-            format!(
-                "不安全条目名 {name:?}（代码页 {cp}，{}）",
-                archive.display()
-            )
-        })?;
-        if !seen.insert(name.to_lowercase()) {
-            bail!(
-                "代码页 {cp} 解码后出现重名条目 {name:?}（{}），拒绝以此列表写盘",
-                archive.display()
-            );
+/// 自动识别 ZIP 条目名的代码页并列出仅供浏览的条目。
+///
+/// 只对 ZIP 生效：7z/RAR 一律拒绝，绝不按 ZIP 名称重新解释随包引擎的路径。
+/// 归档只打开一次，全部原始名称先读进快照，再统一判定，结果同样走路径安全与
+/// 大小写不敏感重名检查；非默认代码页的结果保持只浏览，不会改写任何路径。
+///
+/// 判定顺序：
+/// 1. 名称是纯 ASCII，或默认列表已经能正确显示（默认解码结果与原始字节一致）时
+///    沿用默认列表，返回 `codepage == 0`。
+/// 2. 存在非 ASCII 且未标记、但字节本身是合法 UTF-8、默认显示却不匹配的名称时
+///    采用 65001。
+/// 3. 其余情况在简体中文 GBK（936，本地优先）、日文 Shift-JIS（932）、繁体
+///    Big5（950）、韩文（949）之间用严格解码加平假名/片假名、韩文、汉字计数
+///    评分；平假名/片假名证据充分时判为 932，GBK 解不出汉字而韩文成立时判为
+///    949，否则优先 936，再次为 950。判不出或存在歧义时直接报错并提示手动选择，
+///    不返回猜测列表。
+pub fn list_auto_codepage(archive: &Path) -> Result<AutoListing> {
+    if crate::is_seven_container(archive)? {
+        bail!(
+            "自动识别只对 ZIP 压缩包生效，{} 是 7z 或 RAR，请改用默认列表",
+            archive.display()
+        );
+    }
+
+    let zip = open_zip(archive)?;
+    let raws = read_raw(&zip, archive)?;
+
+    let mut need_utf8 = false;
+    let mut need_legacy = false;
+    let mut shown_utf8 = false;
+    for raw in &raws {
+        if raw.raw.is_ascii() {
+            continue;
         }
-        entries.push(crate::Entry {
-            name,
-            size: data.size(),
-            compressed_size: data.compressed_size(),
-            method: format!("{:?}", data.compression()),
-            is_dir: data.is_dir(),
+        let as_utf8 = std::str::from_utf8(&raw.raw).ok();
+        if raw.default_name.as_deref() == as_utf8 && as_utf8.is_some() {
+            // 默认列表已经正确显示这类非 ASCII UTF-8 名称。
+            // 但仅由双字节 UTF-8 序列构成的证据是弱的：例如 GBK 的“目录/”
+            // (C4 BF C2 BC 2F) 恰好也是合法 UTF-8，会被解成 Ŀ¼/ 并被默认显示，
+            // 若据此直接排除 GBK，自动识别就会失败。
+            // 因此只有出现明确东亚字形（中日韩，含平假名/片假名）或 3/4 字节
+            // UTF-8 字符时，才把 shown_utf8 记为真（用 |=，不覆盖已有证据）。
+            let text = as_utf8.unwrap_or_default();
+            let strong_utf8 = text.chars().any(|ch| {
+                let len = ch.len_utf8();
+                len >= 3
+                    || matches!(
+                        ch as u32,
+                        0x3040..=0x30FF // 平假名、片假名
+                            | 0x3400..=0x4DBF // CJK 扩展 A
+                            | 0x4E00..=0x9FFF // CJK 统一表意文字
+                            | 0xF900..=0xFAFF // CJK 兼容表意文字
+                            | 0xAC00..=0xD7AF // 谚文音节
+                            | 0x3000..=0x303F // CJK 符号和标点
+                    )
+            });
+            shown_utf8 |= strong_utf8;
+            continue;
+        }
+        if as_utf8.is_some() {
+            need_utf8 = true;
+        } else {
+            need_legacy = true;
+        }
+    }
+
+    if need_legacy && (need_utf8 || shown_utf8) {
+        bail!(
+            "{} 的条目名混合了非 UTF-8 字节与已正确显示或未标记的 UTF-8 字节，自动识别无法给出单一代码页，请手动选择",
+            archive.display()
+        );
+    }
+
+    if need_legacy {
+        let codepage = pick_auto_candidate(&raws)?;
+        let label = format!("自动识别代码页 {codepage}");
+        let entries = assemble(archive, &raws, &label, |raw| {
+            decode_checked(&raw.raw, codepage)
+        })?;
+        return Ok(AutoListing { codepage, entries });
+    }
+
+    if need_utf8 {
+        let entries = assemble(archive, &raws, "自动识别代码页 65001", |raw| {
+            decode_checked(&raw.raw, 65001)
+        })?;
+        return Ok(AutoListing {
+            codepage: 65001,
+            entries,
         });
     }
-    Ok(entries)
+
+    let entries = assemble(archive, &raws, "默认列表", |raw| {
+        raw.default_name
+            .clone()
+            .ok_or_else(|| anyhow!("默认列表无法解码条目名"))
+    })?;
+    Ok(AutoListing {
+        codepage: 0,
+        entries,
+    })
+}
+
+/// 各类脚本字符计数：全角假名、半角片假名、韩文音节、汉字。
+#[derive(Debug, Default, Clone, Copy)]
+struct ScriptCounts {
+    kana: i64,
+    half_kana: i64,
+    hangul: i64,
+    han: i64,
+}
+
+/// 统计解码结果里的脚本字符，作为自动识别的评分依据。
+fn count_script(names: &[String]) -> ScriptCounts {
+    let mut counts = ScriptCounts::default();
+    for ch in names.iter().flat_map(|name| name.chars()) {
+        let code = ch as u32;
+        if (0x3040..=0x30FF).contains(&code) {
+            counts.kana += 1;
+        } else if (0xFF61..=0xFF9F).contains(&code) {
+            counts.half_kana += 1;
+        } else if (0xAC00..=0xD7A3).contains(&code) {
+            counts.hangul += 1;
+        } else if (0x4E00..=0x9FFF).contains(&code) {
+            counts.han += 1;
+        }
+    }
+    counts
+}
+
+/// 用严格解码试出一个候选代码页的全部名称；任何名称解码失败即放弃该候选。
+fn try_candidate(raws: &[RawEntry], cp: u32) -> Option<ScriptCounts> {
+    let names = raws
+        .iter()
+        .map(|raw| decode_checked(&raw.raw, cp))
+        .collect::<Result<Vec<String>>>()
+        .ok()?;
+    Some(count_script(&names))
+}
+
+/// 在 936/932/950/949 之间选出一个候选；判不出或存在歧义时报错提示手动选择。
+fn pick_auto_candidate(raws: &[RawEntry]) -> Result<u32> {
+    let gbk = try_candidate(raws, 936);
+    let sjis = try_candidate(raws, 932);
+    let kor = try_candidate(raws, 949);
+    let big5 = try_candidate(raws, 950);
+    let gbk_han = gbk.map_or(0, |counts| counts.han);
+    let sjis_kana = sjis.map_or(0, |counts| counts.kana);
+
+    // 日文：Shift-JIS 严格解码成功，全角假名足够多，且没有半角片假名（单字节
+    // 误读的典型特征）；假名不少于自身解释出的汉字，也不远少于 GBK 解释出的汉字。
+    let japanese = sjis.is_some_and(|counts| {
+        counts.kana >= 4
+            && counts.half_kana == 0
+            && counts.kana >= counts.han
+            && counts.kana * 3 >= gbk_han
+    });
+    // 韩文：CP949 严格解码出足够音节，GBK 解释不出汉字，Shift-JIS 也没有假名证据。
+    let korean = kor.is_some_and(|counts| counts.hangul >= 4 && gbk_han == 0 && sjis_kana < 4);
+
+    if japanese && korean {
+        bail!("自动识别存在歧义（同时符合日文 932 与韩文 949），结果仅为猜测，请手动选择代码页");
+    }
+    if japanese {
+        return Ok(932);
+    }
+    if korean {
+        return Ok(949);
+    }
+    // 本地优先简体中文：其余候选都缺少证据时，GBK 有汉字即采用 GBK。
+    if gbk.is_some_and(|counts| counts.han > 0) {
+        return Ok(936);
+    }
+    if big5.is_some_and(|counts| counts.han > 0) {
+        return Ok(950);
+    }
+    bail!(
+        "无法可靠自动识别条目名代码页（GBK/Shift-JIS/Big5/CP949 均无足够证据），请手动选择代码页"
+    );
 }
 
 /// 解码原始名称并拒绝控制字符。
@@ -382,6 +615,127 @@ mod tests {
         let garbage = td.path().join("garbage.bin");
         std::fs::write(&garbage, b"not an archive at all").unwrap();
         assert!(list_codepage(&garbage, 936).is_err());
+    }
+
+    #[test]
+    fn auto_keeps_default_for_ascii_names() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("ascii.zip");
+        stored_zip(
+            &archive,
+            &[(&b"a.txt"[..], &b"alpha"[..]), (&b"dir/"[..], &b""[..])],
+        );
+
+        let listing = list_auto_codepage(&archive).unwrap();
+        assert_eq!(listing.codepage, 0);
+        assert_eq!(listing.entries.len(), 2);
+        assert_eq!(listing.entries[0].name, "a.txt");
+        assert!(listing.entries[1].is_dir);
+    }
+
+    #[test]
+    fn auto_keeps_default_when_unflagged_utf8_names_already_display_correctly() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("utf8.zip");
+        // 默认列表已正确解码未标记的 UTF-8 名称，保持默认显示。
+        stored_zip(&archive, &[("中文.txt".as_bytes(), &b"utf8"[..])]);
+
+        let listing = list_auto_codepage(&archive).unwrap();
+        assert_eq!(listing.codepage, 0);
+        assert_eq!(listing.entries[0].name, "中文.txt");
+    }
+
+    #[test]
+    fn auto_rejects_mix_of_shown_utf8_and_legacy_names() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("mixed.zip");
+        // 一个默认已正确显示的 UTF-8 名称，加一个非 UTF-8（GBK）名称。
+        stored_zip(
+            &archive,
+            &[
+                ("中文.txt".as_bytes(), &b"utf8"[..]),
+                (&b"\xD6\xD0\xCE\xC4.txt"[..], &b"gbk"[..]),
+            ],
+        );
+
+        assert!(list_auto_codepage(&archive).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_detects_gbk_names() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("gbk.zip");
+        let file_name: &[u8] = &[0xD6, 0xD0, 0xCE, 0xC4, b'.', b't', b'x', b't'];
+        let dir_name: &[u8] = &[0xC4, 0xBF, 0xC2, 0xBC, b'/'];
+        stored_zip(
+            &archive,
+            &[(file_name, &b"zhong"[..]), (dir_name, &b""[..])],
+        );
+
+        let listing = list_auto_codepage(&archive).unwrap();
+        assert_eq!(listing.codepage, 936);
+        assert_eq!(listing.entries[0].name, "中文.txt");
+        assert_eq!(listing.entries[1].name, "目录/");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_detects_shift_jis_names() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("sjis.zip");
+        // “あいうえ.txt” 的 Shift-JIS 字节。
+        let name: &[u8] = &[
+            0x82, 0xA0, 0x82, 0xA2, 0x82, 0xA4, 0x82, 0xA6, b'.', b't', b'x', b't',
+        ];
+        stored_zip(&archive, &[(name, &b"kana"[..])]);
+
+        let listing = list_auto_codepage(&archive).unwrap();
+        assert_eq!(listing.codepage, 932);
+        assert_eq!(listing.entries[0].name, "あいうえ.txt");
+    }
+
+    #[test]
+    fn auto_rejects_traversal_and_duplicates() {
+        let td = tempfile::tempdir().unwrap();
+
+        // 自动识别结果同样必须过路径安全检查。
+        let evil = td.path().join("evil.zip");
+        stored_zip(&evil, &[(&b"../evil.txt"[..], &b"x"[..])]);
+        let err = format!("{:#}", list_auto_codepage(&evil).unwrap_err());
+        assert!(err.contains("不安全"), "unexpected error: {err}");
+
+        // 解码后仅大小写不同的名称同样按重名拒绝。
+        let duplicate = td.path().join("dup.zip");
+        stored_zip(
+            &duplicate,
+            &[(&b"A.txt"[..], &b"one"[..]), (&b"a.txt"[..], &b"two"[..])],
+        );
+        let err = format!("{:#}", list_auto_codepage(&duplicate).unwrap_err());
+        assert!(err.contains("重名"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn auto_gives_up_when_no_candidate_decodes() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("unknown.zip");
+        // 0xFF 在 936/932/950/949 下都不是合法字节。
+        let name: &[u8] = &[0xFF, 0xFE, b'.', b't', b'x', b't'];
+        stored_zip(&archive, &[(name, &b"x"[..])]);
+
+        let err = format!("{:#}", list_auto_codepage(&archive).unwrap_err());
+        assert!(err.contains("手动"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn auto_rejects_non_zip_containers() {
+        let td = tempfile::tempdir().unwrap();
+        let seven = td.path().join("fake.7z");
+        let signature: [u8; 8] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0];
+        std::fs::write(&seven, signature).unwrap();
+
+        let err = list_auto_codepage(&seven).unwrap_err().to_string();
+        assert!(err.contains("ZIP"), "unexpected error: {err}");
     }
 
     #[cfg(not(windows))]

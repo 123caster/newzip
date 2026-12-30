@@ -12,6 +12,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
+/// 自动避让重名时最多尝试的目录序号。
+const MAX_DIR_ATTEMPTS: usize = 10_000;
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -88,9 +91,27 @@ fn run() -> Result<()> {
         )
     })?;
 
+    // 自解压包通常来自浏览器下载：把程序文件上的下载来源标记带到解出的每个
+    // 文件上，否则解出的文件会丢失“来自互联网”提示（与主界面解压一致）。
+    // 尽力而为：源包没有标记、文件系统不支持 ADS 或写失败都不影响解压结果。
+    let zone_note = if newzip::zone::zone_of(&exe).is_some() {
+        let (applied, _skipped) = newzip::zone::propagate_zone(&exe, &target);
+        if applied > 0 {
+            format!("；已把下载来源标记带到 {applied} 个文件")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     show(
         "解压完成",
-        &format!("已解压 {} 个条目到：\n{}", entries.len(), target.display()),
+        &format!(
+            "已解压 {} 个条目到：\n{}{zone_note}",
+            entries.len(),
+            target.display()
+        ),
     );
     Ok(())
 }
@@ -122,8 +143,16 @@ fn folder_name(exe: &Path) -> String {
 
 /// 在 `parent` 下挑一个名字尚未被占用的子目录；真正落地时由
 /// `newzip::extract` 的“目标必须不存在”检查兜底，因此绝不会覆盖。
+///
+/// 编号从 1 起：原名被占用时依次尝试 `名称 (1)`、`名称 (2)`……
 fn free_dir(parent: &Path, base: &str) -> PathBuf {
-    for index in 0..10_000 {
+    free_dir_within(parent, base, MAX_DIR_ATTEMPTS)
+}
+
+/// [`free_dir`] 的可测版本：最多尝试 `attempts` 个名字，全部占用时退回
+/// `名称 (new)`。
+fn free_dir_within(parent: &Path, base: &str, attempts: usize) -> PathBuf {
+    for index in 0..attempts {
         let name = if index == 0 {
             base.to_owned()
         } else {
@@ -145,4 +174,90 @@ fn show(title: &str, text: &str) {
         .set_description(text)
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// 文件名里的特殊字符被替换成下划线，首尾的 `_` 与 `-` 被去掉。
+    #[test]
+    fn folder_name_sanitises_the_executable_name() {
+        assert_eq!(folder_name(Path::new("C:/工具/setup-1.0.exe")), "setup-1_0");
+        assert_eq!(folder_name(Path::new("C:/工具/我的 包.exe")), "我的_包");
+        assert_eq!(folder_name(Path::new("C:/工具/名字.2024.exe")), "名字_2024");
+    }
+
+    /// 清洗后为空（全是特殊字符、或名字被 `_`/`-` 包围）时退回固定中文名。
+    #[test]
+    fn folder_name_falls_back_when_nothing_survives() {
+        assert_eq!(folder_name(Path::new("C:/工具/__.exe")), "NewZip 解压");
+        assert_eq!(folder_name(Path::new("C:/工具/---.exe")), "NewZip 解压");
+        assert_eq!(folder_name(Path::new("C:/工具/***.exe")), "NewZip 解压");
+    }
+
+    /// 名字最多保留 60 个字符；中文按字符计数，不按字节。
+    #[test]
+    fn folder_name_truncates_to_sixty_characters() {
+        let long = "a".repeat(80);
+        let name = folder_name(&Path::new("C:/工具").join(&long));
+        assert_eq!(name.chars().count(), 60);
+
+        let cjk = "文".repeat(80);
+        let name = folder_name(&Path::new("C:/工具").join(&cjk));
+        assert_eq!(name.chars().count(), 60);
+    }
+
+    /// 目标名没有被占用时直接用原名。
+    #[test]
+    fn free_dir_uses_the_base_name_when_it_is_free() {
+        let parent = tempfile::tempdir().unwrap();
+        assert_eq!(free_dir(parent.path(), "包"), parent.path().join("包"));
+    }
+
+    /// 原名被占用时按 `名称 (1)`、`名称 (2)` 递增；编号从 1 起。
+    #[test]
+    fn free_dir_numbers_from_one() {
+        let parent = tempfile::tempdir().unwrap();
+        fs::create_dir(parent.path().join("包")).unwrap();
+        assert_eq!(free_dir(parent.path(), "包"), parent.path().join("包 (1)"));
+
+        fs::create_dir(parent.path().join("包 (1)")).unwrap();
+        assert_eq!(free_dir(parent.path(), "包"), parent.path().join("包 (2)"));
+    }
+
+    /// 编号一直递增；尝试次数用尽后统一退回 `名称 (new)`。
+    #[test]
+    fn free_dir_falls_back_after_the_attempt_limit() {
+        let parent = tempfile::tempdir().unwrap();
+        fs::create_dir(parent.path().join("包")).unwrap();
+        fs::create_dir(parent.path().join("包 (1)")).unwrap();
+        fs::create_dir(parent.path().join("包 (2)")).unwrap();
+
+        // 3 次尝试（原名 + (1) + (2)）全部被占用后兜底。
+        assert_eq!(
+            free_dir_within(parent.path(), "包", 3),
+            parent.path().join("包 (new)")
+        );
+        // 尝试次数够用时不会走到兜底。
+        assert_eq!(
+            free_dir_within(parent.path(), "包", 10),
+            parent.path().join("包 (3)")
+        );
+    }
+
+    /// 返回的目标一定尚不存在；调用方仍由 `newzip::extract` 的"目标必须不存在"
+    /// 检查兜底，因此绝不会覆盖已有内容。
+    #[test]
+    fn free_dir_never_returns_an_existing_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        fs::create_dir(parent.path().join("包")).unwrap();
+        let chosen = free_dir(parent.path(), "包");
+        assert!(
+            !chosen.exists(),
+            "选出的目标不得已存在：{}",
+            chosen.display()
+        );
+    }
 }

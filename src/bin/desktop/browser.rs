@@ -10,6 +10,9 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::Duration;
 
 use eframe::egui;
 use eframe::egui::{
@@ -18,25 +21,35 @@ use eframe::egui::{
 };
 use newzip::Entry;
 
-const WHITE: Color32 = Color32::WHITE;
-const BORDER: Color32 = Color32::from_rgb(0xDF, 0xE6, 0xEE);
-const NAVY: Color32 = Color32::from_rgb(0x1B, 0x2B, 0x3C);
-const BODY: Color32 = Color32::from_rgb(0x2B, 0x35, 0x40);
-const MUTED: Color32 = Color32::from_rgb(0x5E, 0x6E, 0x7E);
-const BLUE: Color32 = Color32::from_rgb(0x1F, 0x6F, 0xEB);
-const PALE_SELECTED: Color32 = Color32::from_rgb(0xD6, 0xE9, 0xFB);
-const ROW_HOVER: Color32 = Color32::from_rgb(0xF0, 0xF7, 0xFE);
-const STRIPE: Color32 = Color32::from_rgb(0xFC, 0xFE, 0xFF);
-const SEPARATOR: Color32 = Color32::from_rgb(0xEC, 0xF1, 0xF7);
+use crate::theme::{self, Palette};
+
+#[path = "metalist.rs"]
+#[allow(dead_code)] // 由数据模块提供，这里只调用 load。
+mod metalist;
+
+// 界面颜色不再写死：全部经 theme::palette 按当前深浅模式取语义槽位
+// （bg/text/accent/selected…），深色模式浏览区随之整体换色且保持对比度。
+// 只有文件夹/归档图标本身的装饰色保留常量。
 const FOLDER: Color32 = Color32::from_rgb(0xF2, 0xB4, 0x2A);
 const FOLDER_EDGE: Color32 = Color32::from_rgb(0xD1, 0x93, 0x14);
 
-/// 表格行高（舒适，兼顾 16px 文件名）。
-const ROW_H: f32 = 27.0;
-/// 表头行高。
-const HEADER_H: f32 = 28.0;
-/// 左树行高。
-const TREE_H: f32 = 27.0;
+/// 每帧一次：读取当前主题调色板。深浅模式由 `theme::apply` 写入的全局
+/// `Visuals` 决定（未设置过时回退浅色），手绘代码据此取色，
+/// 保证浏览区与内置控件同步变色。
+fn pal(ui: &Ui) -> Palette {
+    Palette::current(ui.ctx())
+}
+
+/// 表格行高 / 表头与树行高（egui 点）：跟随「外观」里的行高设置，
+/// 由 `theme::apply` 换算后存入 `ctx.data`，未应用设置时回退默认值。
+fn row_h(ui: &Ui) -> f32 {
+    theme::row_height(ui.ctx())
+}
+
+fn head_h(ui: &Ui) -> f32 {
+    theme::tree_height(ui.ctx())
+}
+
 /// 面包屑工具条高度。
 const BAR_H: f32 = 34.0;
 /// 底部状态栏高度。
@@ -67,10 +80,6 @@ const TILE_ICON: f32 = 40.0;
 const GRID_PAD: f32 = 12.0;
 /// 截断提醒条高度。
 const WARN_H: f32 = 24.0;
-/// 提醒条配色。
-const WARN_BG: Color32 = Color32::from_rgb(0xFF, 0xF4, 0xE0);
-const WARN_EDGE: Color32 = Color32::from_rgb(0xF0, 0xD2, 0x9A);
-const WARN_INK: Color32 = Color32::from_rgb(0x8A, 0x5A, 0x00);
 
 /// 可排序的列。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +89,36 @@ enum SortKey {
     Size,
     Type,
     Method,
+    /// 附加元数据列（0=修改时间 … 4=备注），只在用户勾选后出现。
+    Extra(usize),
+}
+
+/// 附加元数据列的标题与固定宽度，顺序与 `extra_mask` 的低 5 位一致。
+const EXTRA_LABELS: [&str; 5] = ["修改时间", "加密算法", "CRC32", "属性", "备注"];
+const EXTRA_WIDTHS: [f32; 5] = [136.0, 92.0, 92.0, 64.0, 140.0];
+
+/// 列菜单/表头菜单里可勾选的列：名称固定，其余按顺序排列。
+const ALL_COLUMNS: [SortKey; 9] = [
+    SortKey::Compressed,
+    SortKey::Size,
+    SortKey::Type,
+    SortKey::Method,
+    SortKey::Extra(0),
+    SortKey::Extra(1),
+    SortKey::Extra(2),
+    SortKey::Extra(3),
+    SortKey::Extra(4),
+];
+
+fn column_label(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "名称",
+        SortKey::Compressed => "压缩后大小",
+        SortKey::Size => "原始大小",
+        SortKey::Type => "类型",
+        SortKey::Method => "压缩方式",
+        SortKey::Extra(index) => EXTRA_LABELS.get(index).copied().unwrap_or("附加列"),
+    }
 }
 
 /// 右侧视图模式。详细列表保持默认，图标视图只画内置图标，不解包缩略图。
@@ -126,13 +165,15 @@ impl ColumnFlags {
             SortKey::Size => self.size,
             SortKey::Type => self.kind,
             SortKey::Method => self.method,
+            // 附加列由 `Browser::extra_mask` 独立控制，不放进这组内置标志。
+            SortKey::Extra(_) => false,
         }
     }
 
     fn set(&mut self, key: SortKey, visible: bool) {
         match key {
             // 名称列不可隐藏：隐藏后整张表就没有可读的标识了。
-            SortKey::Name => {}
+            SortKey::Name | SortKey::Extra(_) => {}
             SortKey::Compressed => self.compressed = visible,
             SortKey::Size => self.size = visible,
             SortKey::Type => self.kind = visible,
@@ -220,10 +261,10 @@ fn file_kind(name: &str) -> FileKind {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "cab" => FileKind::Archive,
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "tiff" => {
-            FileKind::Image
-        }
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "cab" | "lzh" | "lha"
+        | "zipx" => FileKind::Archive,
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "tiff"
+        | "avif" => FileKind::Image,
         "txt" | "md" | "pdf" | "doc" | "docx" | "rtf" | "log" | "epub" => FileKind::Doc,
         "xls" | "xlsx" | "csv" | "ods" => FileKind::Sheet,
         "rs" | "c" | "h" | "cpp" | "hpp" | "js" | "ts" | "json" | "toml" | "py" | "go" | "java"
@@ -234,10 +275,12 @@ fn file_kind(name: &str) -> FileKind {
     }
 }
 
-fn kind_color(kind: FileKind) -> Color32 {
-    match kind {
+/// 文件类型配色。浅色模式原样返回历史常量（外观逐像素不变），深色模式经
+/// [`Palette::adapt`] 按背景提亮到可读，绝不出现深底上的深色图标/文字。
+fn kind_color(kind: FileKind, pal: &Palette) -> Color32 {
+    let light = match kind {
         FileKind::Folder => FOLDER,
-        FileKind::Archive => BLUE,
+        FileKind::Archive => pal.accent,
         FileKind::Image => Color32::from_rgb(0x2E, 0xA0, 0x6B),
         FileKind::Doc => Color32::from_rgb(0x3B, 0x7B, 0xD8),
         FileKind::Sheet => Color32::from_rgb(0x1E, 0x9B, 0x5A),
@@ -245,7 +288,9 @@ fn kind_color(kind: FileKind) -> Color32 {
         FileKind::Audio => Color32::from_rgb(0xD8, 0x7A, 0x1E),
         FileKind::Video => Color32::from_rgb(0xC0, 0x45, 0x6E),
         FileKind::Other => Color32::from_rgb(0x7A, 0x8A, 0x99),
-    }
+    };
+    // adapt：浅色原样返回；深色按当前背景提亮到 ≥3:1 对比度。
+    pal.adapt(light)
 }
 
 fn kind_label(name: &str, is_dir: bool) -> String {
@@ -346,26 +391,27 @@ fn draw_folder(painter: &egui::Painter, rect: Rect) {
     );
 }
 
-fn draw_archive(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(3), BLUE);
+fn draw_archive(painter: &egui::Painter, rect: Rect, pal: &Palette) {
+    painter.rect_filled(rect, CornerRadius::same(3), pal.accent);
+    // 描边原为固定深蓝：深色模式下按当前背景提亮，避免和暗底混成一片。
     painter.rect_stroke(
         rect,
         CornerRadius::same(3),
-        Stroke::new(1.0_f32, Color32::from_rgb(0x14, 0x4F, 0xB0)),
+        Stroke::new(1.0_f32, pal.adapt(Color32::from_rgb(0x14, 0x4F, 0xB0))),
         StrokeKind::Inside,
     );
     for line in 0..3 {
         let y = rect.top() + 4.0 + line as f32 * 3.5;
         painter.line_segment(
             [pos2(rect.left() + 4.5, y), pos2(rect.right() - 4.5, y)],
-            Stroke::new(1.0_f32, WHITE),
+            Stroke::new(1.0_f32, pal.on_accent),
         );
     }
 }
 
-fn draw_file(painter: &egui::Painter, rect: Rect, kind: FileKind) {
-    let color = kind_color(kind);
-    painter.rect_filled(rect, CornerRadius::same(2), WHITE);
+fn draw_file(painter: &egui::Painter, rect: Rect, kind: FileKind, pal: &Palette) {
+    let color = kind_color(kind, pal);
+    painter.rect_filled(rect, CornerRadius::same(2), pal.bg);
     painter.rect_stroke(
         rect,
         CornerRadius::same(2),
@@ -390,11 +436,11 @@ fn draw_file(painter: &egui::Painter, rect: Rect, kind: FileKind) {
     );
 }
 
-fn draw_icon(painter: &egui::Painter, rect: Rect, kind: FileKind) {
+fn draw_icon(painter: &egui::Painter, rect: Rect, kind: FileKind, pal: &Palette) {
     match kind {
         FileKind::Folder => draw_folder(painter, rect),
-        FileKind::Archive => draw_archive(painter, rect),
-        other => draw_file(painter, rect, other),
+        FileKind::Archive => draw_archive(painter, rect, pal),
+        other => draw_file(painter, rect, other, pal),
     }
 }
 
@@ -419,7 +465,7 @@ fn draw_triangle(painter: &egui::Painter, rect: Rect, open: bool, color: Color32
 fn menu_item(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,
-        egui::Button::new(egui::RichText::new(text).size(13.0).color(NAVY))
+        egui::Button::new(egui::RichText::new(text).size(13.0).color(pal(ui).text))
             .frame(false)
             .min_size(vec2(150.0, 24.0)),
     )
@@ -485,6 +531,13 @@ pub(crate) struct Browser {
     view: ViewMode,
     /// 详细表格中可自定义显隐的列。
     columns: ColumnFlags,
+    /// 附加元数据列的显示掩码（低 5 位：修改时间/加密算法/CRC32/属性/备注）。
+    /// 默认 0，即保持原来的五列布局；持久化由外层负责。
+    pub(super) extra_mask: u8,
+    /// 附加列数据，按 `Entry` 原始索引对齐；归档切换或重建后立即作废。
+    extra: Option<Arc<Vec<[String; 5]>>>,
+    /// 后台读取附加列的接收端；同一归档同时只允许一个读取任务。
+    extra_rx: Option<mpsc::Receiver<Arc<Vec<[String; 5]>>>>,
     /// 因超过层级上限而被截断的条目数；>0 时必须显式提醒。
     depth_truncated: usize,
     /// 因超过节点数量上限而未收录的条目数；>0 时必须显式提醒。
@@ -499,10 +552,17 @@ pub(crate) struct Browser {
     tree_rows: Vec<TreeRow>,
     tree_dirty: bool,
     scroll_reset: bool,
+    /// 详细表格的横向滚动偏移（仅勾选附加列、总宽超出窗口时非零）。
+    hscroll: f32,
     tree_scroll_to: Option<usize>,
     open: Option<(usize, Vec<usize>)>,
     action: Option<&'static str>,
     menu: Option<(Pos2, RowItem)>,
+    /// 表头右键弹出的列开关菜单位置（与「列 ▾」下拉等价）。
+    header_menu: Option<Pos2>,
+    /// 左键按住并越过拖动阈值后生成的一次「拖出到资源管理器」请求。
+    /// 只保存按下时的选中快照，真正的解压与系统拖放由 `more` 模块消费后执行。
+    drag: Option<Vec<usize>>,
 }
 
 impl Default for Browser {
@@ -524,10 +584,14 @@ impl Default for Browser {
             asc: true,
             view: ViewMode::Details,
             columns: ColumnFlags::default(),
+            extra_mask: 0,
+            extra: None,
+            extra_rx: None,
             depth_truncated: 0,
             nodes_truncated: 0,
             tree_overflow: Cell::new(false),
-            exact_bytes: true,
+            // 默认显示易读大小（KB/MB）；精确字节是可选的详细显示。
+            exact_bytes: false,
             tree_visible: true,
             split: 0.24,
             rows: Vec::new(),
@@ -535,10 +599,13 @@ impl Default for Browser {
             tree_rows: Vec::new(),
             tree_dirty: true,
             scroll_reset: true,
+            hscroll: 0.0,
             tree_scroll_to: None,
             open: None,
             action: None,
             menu: None,
+            header_menu: None,
+            drag: None,
         }
     }
 }
@@ -654,6 +721,62 @@ impl Browser {
         self.open = None;
         self.action = None;
         self.menu = None;
+        self.header_menu = None;
+        self.drag = None;
+        // 归档换了或模型重建：附加列缓存必须立刻作废，旧索引绝不跨包复用。
+        self.extra = None;
+        self.extra_rx = None;
+        self.hscroll = 0.0;
+    }
+
+    /// 附加列是否勾选（低 5 位顺序：修改时间/加密算法/CRC32/属性/备注）。
+    fn extra_visible(&self, index: usize) -> bool {
+        index < 5 && self.extra_mask & (1 << index) != 0
+    }
+
+    /// 按原始索引取附加列文本；未加载、越界或未知一律给空串，绝不猜测。
+    fn extra_cell(&self, idx: usize, column: usize) -> &str {
+        self.extra
+            .as_ref()
+            .and_then(|rows| rows.get(idx))
+            .and_then(|row| row.get(column))
+            .map_or("", String::as_str)
+    }
+
+    /// 后台读取附加列：只读归档解析出的元数据，绝不触碰实际文件。
+    fn start_extra(&mut self, archive: &Path, count: usize, ctx: &egui::Context) {
+        if self.extra.is_some() || self.extra_rx.is_some() || count == 0 {
+            return;
+        }
+        let path = archive.to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let rows = metalist::load(&path, count);
+            let _ = tx.send(Arc::new(rows));
+            // 后台完成后再唤醒一帧，界面立即刷新。
+            ctx.request_repaint();
+        });
+        self.extra_rx = Some(rx);
+    }
+
+    /// 收后台结果；仍在读取时按 150ms 续帧，读取失败则停止重试（显示空）。
+    fn poll_extra(&mut self, ctx: &egui::Context) {
+        let Some(result) = self.extra_rx.as_ref().map(mpsc::Receiver::try_recv) else {
+            return;
+        };
+        match result {
+            Ok(rows) => {
+                self.extra = Some(rows);
+                self.extra_rx = None;
+            }
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(150)),
+            Err(TryRecvError::Disconnected) => {
+                // 后台失败：标记为已加载（空），避免每帧重复起线程。
+                self.extra = Some(Arc::new(Vec::new()));
+                self.extra_rx = None;
+            }
+        }
     }
 
     fn ensure_rows(&mut self, files: &[Entry]) {
@@ -721,7 +844,7 @@ impl Browser {
         let key = match self.sort {
             SortKey::Size => left.size.cmp(&right.size),
             SortKey::Compressed => left.csize.cmp(&right.csize),
-            SortKey::Name | SortKey::Type | SortKey::Method => Ordering::Equal,
+            SortKey::Name | SortKey::Type | SortKey::Method | SortKey::Extra(_) => Ordering::Equal,
         };
         let ord = key.then_with(|| cmp_name(&left.name, &right.name));
         if self.asc { ord } else { ord.reverse() }
@@ -738,6 +861,10 @@ impl Browser {
                 &kind_label(&right.name, false),
             ),
             SortKey::Method => cmp_name(&left.method, &right.method),
+            // 附加列按原始索引取文本排序；未加载/未知一律空串。
+            SortKey::Extra(column) => {
+                cmp_name(self.extra_cell(a, column), self.extra_cell(b, column))
+            }
         };
         let ord = key.then_with(|| cmp_name(&left.name, &right.name));
         if self.asc { ord } else { ord.reverse() }
@@ -869,6 +996,7 @@ impl Browser {
         self.sel.clear();
         self.anchor = None;
         self.cursor_row = None;
+        self.drag = None;
         self.rows_dirty = true;
         self.scroll_reset = true;
     }
@@ -991,7 +1119,10 @@ impl Browser {
     }
 
     fn column_visible(&self, key: SortKey) -> bool {
-        self.columns.visible(key)
+        match key {
+            SortKey::Extra(column) => self.extra_visible(column),
+            _ => self.columns.visible(key),
+        }
     }
 
     /// 显示/隐藏详细列表中的一列。名称列不可隐藏；隐藏当前排序列时回落到名称排序。
@@ -999,7 +1130,16 @@ impl Browser {
         if key == SortKey::Name || self.column_visible(key) == visible {
             return;
         }
-        self.columns.set(key, visible);
+        match key {
+            SortKey::Extra(column) if column < 5 => {
+                if visible {
+                    self.extra_mask |= 1 << column;
+                } else {
+                    self.extra_mask &= !(1 << column);
+                }
+            }
+            _ => self.columns.set(key, visible),
+        }
         if !visible && self.sort == key {
             self.sort = SortKey::Name;
             self.asc = true;
@@ -1089,6 +1229,11 @@ impl Browser {
         // 窄窗口仍会自动收起类型/压缩方式，避免名称列被挤没。
         let show_type = self.columns.kind && width > 680.0;
         let show_method = self.columns.method && width > 800.0;
+        let extra_cols: Vec<(usize, f32)> = (0..5)
+            .filter(|&index| self.extra_visible(index))
+            .map(|index| (index, EXTRA_WIDTHS[index]))
+            .collect();
+        // 附加列不参与名称列宽度计算：勾选后总宽超出窗口，靠横向滚动查看。
         let extra = (if show_comp { comp } else { 0.0 })
             + (if show_size { size } else { 0.0 })
             + (if show_type { 104.0 } else { 0.0 })
@@ -1129,6 +1274,16 @@ impl Browser {
                 label: "压缩方式",
                 width: 108.0,
                 right: false,
+            });
+        }
+        // 附加列勾选后一律显示：总宽超出窗口时整块内容改为横向滚动，名称列不受挤压。
+        for (index, width) in extra_cols {
+            cols.push(Col {
+                key: SortKey::Extra(index),
+                label: EXTRA_LABELS[index],
+                width,
+                // 行内文本统一右对齐，表头保持一致。
+                right: true,
             });
         }
         cols
@@ -1211,6 +1366,45 @@ impl Browser {
         self.tree_visible = !self.tree_visible;
     }
 
+    /// 把跨包保留的用户偏好压成位图（低到高）：
+    /// 树、精确字节（默认 0＝易读大小）、图标视图、压缩/大小/类型/方法列，
+    /// 以及 `extra_mask` 低 5 位。
+    pub(super) fn view_bits(&self) -> u16 {
+        let mut bits = 0u16;
+        bits |= u16::from(self.tree_visible);
+        bits |= u16::from(self.exact_bytes) << 1;
+        bits |= u16::from(self.view == ViewMode::Icons) << 2;
+        bits |= u16::from(self.columns.compressed) << 3;
+        bits |= u16::from(self.columns.size) << 4;
+        bits |= u16::from(self.columns.kind) << 5;
+        bits |= u16::from(self.columns.method) << 6;
+        bits |= u16::from(self.extra_mask & 0b1_1111) << 7;
+        bits
+    }
+
+    /// 按 [`Self::view_bits`] 的布局还原用户偏好。
+    pub(super) fn restore_bits(&mut self, bits: u16) {
+        self.tree_visible = bits & 1 != 0;
+        self.exact_bytes = bits & (1 << 1) != 0;
+        self.view = if bits & (1 << 2) != 0 {
+            ViewMode::Icons
+        } else {
+            ViewMode::Details
+        };
+        self.columns.compressed = bits & (1 << 3) != 0;
+        self.columns.size = bits & (1 << 4) != 0;
+        self.columns.kind = bits & (1 << 5) != 0;
+        self.columns.method = bits & (1 << 6) != 0;
+        self.extra_mask = ((bits >> 7) & 0b1_1111) as u8;
+    }
+
+    /// 清空归档相关状态，但保留视图与列等用户偏好。
+    pub(super) fn clear_archive(&mut self) {
+        let bits = self.view_bits();
+        *self = Self::default();
+        self.restore_bits(bits);
+    }
+
     /// 在详细列表与大图标视图之间切换（与路径栏右侧的视图下拉等价）。
     pub(crate) fn toggle_details(&mut self) {
         self.set_view(match self.view {
@@ -1229,6 +1423,19 @@ impl Browser {
         self.exact_bytes = !self.exact_bytes;
     }
 
+    /// 恢复持久化的附加列掩码；只保留低 5 位，切换后重新按需读取。
+    #[allow(dead_code)] // 持久化由外层负责，这里只提供写回入口。
+    pub(super) fn set_extra_mask(&mut self, mask: u8) {
+        let mask = mask & 0b1_1111;
+        if self.extra_mask == mask {
+            return;
+        }
+        self.extra_mask = mask;
+        self.extra = None;
+        self.extra_rx = None;
+        self.rows_dirty = true;
+    }
+
     /// 当前目录的直接文件数、直接子文件夹数。
     pub(crate) fn counts(&self) -> (usize, usize) {
         if self.nodes.is_empty() {
@@ -1245,6 +1452,13 @@ impl Browser {
     /// 右键菜单动作：extract / delete / rename / copy / info。
     pub(crate) fn take_action(&mut self) -> Option<&'static str> {
         self.action.take()
+    }
+
+    /// 取走一次「拖出到资源管理器」请求：按下时的选中快照（原始索引）。
+    ///
+    /// 只有左键越过拖动阈值才生成；请求由 `more` 模块消费，本模块不碰文件系统。
+    pub(crate) fn take_drag(&mut self) -> Option<Vec<usize>> {
+        self.drag.take()
     }
 
     /// 键盘移动光标：详细列表按行，图标网格按“每行单元格数”跨行。
@@ -1352,7 +1566,7 @@ impl Browser {
             Align2::LEFT_CENTER,
             text,
             FontId::proportional(12.0),
-            MUTED,
+            pal(ui).text_muted,
         );
     }
 
@@ -1418,6 +1632,14 @@ impl Browser {
 impl Browser {
     pub(crate) fn show(&mut self, ui: &mut Ui, archive: &Path, files: &[Entry]) {
         self.sync(archive, files);
+        // 只有需要附加列时才读一次归档；切换归档或重建后由 rebuild 清缓存。
+        if self.extra_mask != 0 && self.view == ViewMode::Details {
+            let ctx = ui.ctx().clone();
+            self.start_extra(archive, files.len(), &ctx);
+            self.poll_extra(&ctx);
+        } else {
+            self.extra_rx = None;
+        }
         self.ensure_rows(files);
         self.ensure_tree();
         let area = ui.available_rect_before_wrap();
@@ -1425,7 +1647,8 @@ impl Browser {
             return;
         }
         let _bg = ui.allocate_rect(area, Sense::hover());
-        ui.painter().rect_filled(area, CornerRadius::ZERO, WHITE);
+        let pal = pal(ui);
+        ui.painter().rect_filled(area, CornerRadius::ZERO, pal.bg);
 
         let show_tree = self.tree_visible && area.width() > 380.0;
         let mut left_w = 0.0;
@@ -1449,9 +1672,9 @@ impl Browser {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
             let color = if resp.hovered() || resp.dragged() {
-                BLUE
+                pal.accent
             } else {
-                SEPARATOR
+                pal.separator
             };
             ui.painter().rect_filled(
                 Rect::from_min_size(
@@ -1466,7 +1689,7 @@ impl Browser {
                     pos2(left.right(), area.top()),
                     pos2(left.right(), area.bottom()),
                 ],
-                Stroke::new(1.0_f32, BORDER),
+                Stroke::new(1.0_f32, pal.border),
             );
         }
         let right = Rect::from_min_max(
@@ -1480,6 +1703,7 @@ impl Browser {
             self.right_ui(ui, files);
         });
         self.menu_ui(ui);
+        self.header_menu_ui(ui);
     }
 
     fn tree_ui(&mut self, ui: &mut Ui) {
@@ -1487,7 +1711,8 @@ impl Browser {
         if area.width() < 40.0 || area.height() < 30.0 {
             return;
         }
-        ui.painter().rect_filled(area, CornerRadius::ZERO, WHITE);
+        let p = pal(ui);
+        ui.painter().rect_filled(area, CornerRadius::ZERO, p.bg);
         let head = Rect::from_min_size(area.min, vec2(area.width(), BAR_H));
         let archive_name = self
             .nodes
@@ -1501,7 +1726,7 @@ impl Browser {
                     ui.label(
                         egui::RichText::new(archive_name)
                             .size(15.0)
-                            .color(NAVY)
+                            .color(p.text)
                             .strong(),
                     );
                 });
@@ -1512,10 +1737,11 @@ impl Browser {
                 pos2(area.left(), head.bottom()),
                 pos2(area.right(), head.bottom()),
             ],
-            Stroke::new(1.0_f32, SEPARATOR),
+            Stroke::new(1.0_f32, p.separator),
         );
         let body = Rect::from_min_max(pos2(area.left(), head.bottom()), area.max);
         let count = self.tree_rows.len();
+        let row = head_h(ui);
         let mut scroll = ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("nz-tree-scroll");
@@ -1524,11 +1750,11 @@ impl Browser {
             .take()
             .and_then(|target| self.tree_rows.iter().position(|row| row.node == target));
         if let Some(index) = scroll_target {
-            let offset = (index as f32 * TREE_H - body.height() * 0.4).max(0.0);
+            let offset = (index as f32 * row - body.height() * 0.4).max(0.0);
             scroll = scroll.vertical_scroll_offset(offset);
         }
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-            scroll.show_rows(ui, TREE_H, count, |ui, range| {
+            scroll.show_rows(ui, row, count, |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.set_width(ui.available_width());
                 let rows = std::mem::take(&mut self.tree_rows);
@@ -1543,36 +1769,38 @@ impl Browser {
     }
 
     fn tree_row_ui(&mut self, ui: &mut Ui, row: TreeRow) {
+        let p = pal(ui);
+        let height = head_h(ui);
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, TREE_H), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
         if !ui.is_rect_visible(rect) {
             return;
         }
         let is_current = row.node == self.current;
         let painter = ui.painter().clone();
         if is_current {
-            painter.rect_filled(rect, CornerRadius::ZERO, PALE_SELECTED);
+            painter.rect_filled(rect, CornerRadius::ZERO, p.selected);
             painter.rect_filled(
                 Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
                 CornerRadius::ZERO,
-                BLUE,
+                p.accent,
             );
         } else if resp.hovered() {
-            painter.rect_filled(rect, CornerRadius::ZERO, ROW_HOVER);
+            painter.rect_filled(rect, CornerRadius::ZERO, p.hover);
         }
         let x = rect.left() + 4.0 + row.depth as f32 * INDENT;
-        let tri = Rect::from_min_size(pos2(x, rect.top()), vec2(TRI_W, TREE_H));
+        let tri = Rect::from_min_size(pos2(x, rect.top()), vec2(TRI_W, height));
         if row.children {
             draw_triangle(
                 &painter,
                 tri,
                 row.open,
-                if is_current { BLUE } else { MUTED },
+                if is_current { p.accent } else { p.text_muted },
             );
         }
         let icon = Rect::from_min_size(pos2(x + TRI_W, rect.center().y - 8.0), vec2(16.0, 16.0));
         if row.node == self.root {
-            draw_archive(&painter, icon);
+            draw_archive(&painter, icon, &p);
         } else {
             draw_folder(&painter, icon);
         }
@@ -1587,7 +1815,7 @@ impl Browser {
                 Align2::LEFT_CENTER,
                 name,
                 FontId::proportional(NAME_FONT),
-                if is_current { NAVY } else { BODY },
+                if is_current { p.text } else { p.body },
             );
         }
         if let (true, Some(pointer)) = (resp.clicked(), resp.interact_pointer_pos()) {
@@ -1607,20 +1835,22 @@ impl Browser {
         if area.width() < 40.0 || area.height() < 80.0 {
             return;
         }
-        ui.painter().rect_filled(area, CornerRadius::ZERO, WHITE);
+        let p = pal(ui);
+        ui.painter().rect_filled(area, CornerRadius::ZERO, p.bg);
 
         let bar = Rect::from_min_size(area.min, vec2(area.width(), BAR_H));
         let search_focus = self.toolbar_ui(ui, bar);
 
-        // 目录模型被上限截断时，在表格/网格上方常驻一条黄色提醒，绝不静默。
+        // 目录模型被上限截断时，在表格/网格上方常驻一条提醒，绝不静默。
         // 极矮的窗口放不下提醒条时优先保证列表本身可见，状态栏仍会提示截断。
         let mut top = bar.bottom();
         if let Some(notice) = self.truncation_notice().filter(|_| area.height() > 200.0) {
             let warn = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), WARN_H));
-            ui.painter().rect_filled(warn, CornerRadius::ZERO, WARN_BG);
+            ui.painter()
+                .rect_filled(warn, CornerRadius::ZERO, p.warn_bg);
             ui.painter().line_segment(
                 [warn.left_bottom(), warn.right_bottom()],
-                Stroke::new(1.0_f32, WARN_EDGE),
+                Stroke::new(1.0_f32, p.warn_edge),
             );
             ui.painter()
                 .with_clip_rect(warn.shrink2(vec2(8.0, 0.0)))
@@ -1629,7 +1859,7 @@ impl Browser {
                     Align2::LEFT_CENTER,
                     notice,
                     FontId::proportional(12.0),
-                    WARN_INK,
+                    p.warn_ink,
                 );
             top = warn.bottom();
         }
@@ -1637,7 +1867,7 @@ impl Browser {
         // 图标视图不画表头；详细列表的表头与行共用同一份列定义，保证对齐。
         let cols = self.columns(area.width());
         let header_h = if self.view == ViewMode::Details {
-            HEADER_H
+            head_h(ui)
         } else {
             0.0
         };
@@ -1660,7 +1890,7 @@ impl Browser {
                 pos2(area.left(), rows_rect.bottom()),
                 pos2(area.right(), rows_rect.bottom()),
             ],
-            Stroke::new(1.0_f32, SEPARATOR),
+            Stroke::new(1.0_f32, p.separator),
         );
         if status_h > 0.0 {
             let status = Rect::from_min_max(pos2(area.left(), rows_rect.bottom()), area.max);
@@ -1670,6 +1900,7 @@ impl Browser {
     }
 
     fn toolbar_ui(&mut self, ui: &mut Ui, rect: Rect) -> bool {
+        let p = pal(ui);
         let mut search_focus = false;
         let inner = rect.shrink2(vec2(8.0, 4.0));
         if inner.width() < 60.0 {
@@ -1701,11 +1932,7 @@ impl Browser {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                 let can_up = !self.nodes.is_empty() && self.current != self.root;
-                let up_color = if can_up {
-                    NAVY
-                } else {
-                    Color32::from_gray(0xB4)
-                };
+                let up_color = if can_up { p.text } else { p.text_faint };
                 let up = ui
                     .add(
                         egui::Button::new(egui::RichText::new("↑").size(15.0).color(up_color))
@@ -1720,13 +1947,13 @@ impl Browser {
             });
         });
 
-        // 搜索框：明显的浅灰边框，避免和背景混在一起。
+        // 搜索框：与背景区分的边框，避免和底色混在一起。
         ui.painter()
-            .rect_filled(search_rect, CornerRadius::same(4), WHITE);
+            .rect_filled(search_rect, CornerRadius::same(4), p.bg);
         ui.painter().rect_stroke(
             search_rect,
             CornerRadius::same(4),
-            Stroke::new(1.0_f32, BORDER),
+            Stroke::new(1.0_f32, p.border),
             StrokeKind::Inside,
         );
         let hint = if self.global {
@@ -1739,11 +1966,7 @@ impl Browser {
             let resp = ui.add_sized(
                 vec2(edit_rect.width(), edit_rect.height()),
                 TextEdit::singleline(&mut self.search)
-                    .hint_text(
-                        egui::RichText::new(hint)
-                            .size(13.0)
-                            .color(Color32::from_gray(0x9A)),
-                    )
+                    .hint_text(egui::RichText::new(hint).size(13.0).color(p.text_faint))
                     .font(FontId::proportional(14.0))
                     .frame(false)
                     .margin(Margin::symmetric(2, 2)),
@@ -1762,7 +1985,7 @@ impl Browser {
         ui.scope_builder(UiBuilder::new().max_rect(controls), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                ui.style_mut().visuals.override_text_color = Some(NAVY);
+                ui.style_mut().visuals.override_text_color = Some(p.text);
                 self.view_menu_ui(ui);
                 if self.view == ViewMode::Details {
                     self.columns_menu_ui(ui);
@@ -1774,16 +1997,17 @@ impl Browser {
 
     /// 视图下拉：详细列表 / 大图标。两种模式共用同一份行缓存与选择语义。
     fn view_menu_ui(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
         let selected = self.view;
         let mut chosen: Option<ViewMode> = None;
         let _ = ui.menu_button(
             egui::RichText::new(format!("{} ▾", selected.label()))
                 .size(13.0)
-                .color(NAVY),
+                .color(p.text),
             |ui| {
                 ui.set_min_width(158.0);
                 for mode in [ViewMode::Details, ViewMode::Icons] {
-                    let mut text = egui::RichText::new(mode.label()).size(13.0).color(NAVY);
+                    let mut text = egui::RichText::new(mode.label()).size(13.0).color(p.text);
                     if mode == selected {
                         text = text.strong();
                     }
@@ -1801,7 +2025,7 @@ impl Browser {
                 ui.label(
                     egui::RichText::new("缩略图不解包，沿用内置图标")
                         .size(11.5)
-                        .color(MUTED),
+                        .color(p.text_muted),
                 );
             },
         );
@@ -1812,32 +2036,35 @@ impl Browser {
 
     /// 列显隐下拉：名称列固定，其余列可勾选；窄窗口仍会自动收起部分列。
     fn columns_menu_ui(&mut self, ui: &mut Ui) {
-        let _ = ui.menu_button(egui::RichText::new("列 ▾").size(13.0).color(NAVY), |ui| {
-            ui.set_min_width(178.0);
-            for (key, label) in [
-                (SortKey::Compressed, "压缩后大小"),
-                (SortKey::Size, "原始大小"),
-                (SortKey::Type, "类型"),
-                (SortKey::Method, "压缩方式"),
-            ] {
-                let mut on = self.columns.visible(key);
-                if ui
-                    .checkbox(&mut on, egui::RichText::new(label).size(13.0).color(NAVY))
-                    .changed()
-                {
-                    self.set_column_visible(key, on);
+        let p = pal(ui);
+        let _ = ui.menu_button(
+            egui::RichText::new("列 ▾").size(13.0).color(p.text),
+            |ui| {
+                ui.set_min_width(178.0);
+                for key in ALL_COLUMNS {
+                    let mut on = self.column_visible(key);
+                    let label = column_label(key);
+                    if ui
+                        .checkbox(&mut on, egui::RichText::new(label).size(13.0).color(p.text))
+                        .changed()
+                    {
+                        self.set_column_visible(key, on);
+                    }
                 }
-            }
-            ui.separator();
-            ui.label(
-                egui::RichText::new("名称列固定显示；窗口较窄时自动收起类型/压缩方式")
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(
+                        "名称列固定；窗口较窄时自动收起类型/压缩方式；附加列可横向滚动",
+                    )
                     .size(11.5)
-                    .color(MUTED),
-            );
-        });
+                    .color(p.text_muted),
+                );
+            },
+        );
     }
 
     fn breadcrumb_ui(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
         let chain = self.path_chain();
         if chain.is_empty() {
             return;
@@ -1847,11 +2074,11 @@ impl Browser {
         ui.spacing_mut().item_spacing.x = 6.0;
         let start = chain.len().saturating_sub(6);
         if start > 0 {
-            ui.label(egui::RichText::new("…").size(14.0).color(MUTED));
+            ui.label(egui::RichText::new("…").size(14.0).color(p.text_muted));
         }
         for (index, node) in chain.iter().enumerate().skip(start) {
             if index > 0 {
-                ui.label(egui::RichText::new(">").size(13.0).color(MUTED));
+                ui.label(egui::RichText::new(">").size(13.0).color(p.text_muted));
             }
             let last = index + 1 == chain.len();
             let name = if *node == self.root {
@@ -1862,7 +2089,7 @@ impl Browser {
             let mut text =
                 egui::RichText::new(name)
                     .size(14.0)
-                    .color(if last { NAVY } else { BLUE });
+                    .color(if last { p.text } else { p.accent });
             if last {
                 text = text.strong();
             }
@@ -1884,22 +2111,27 @@ impl Browser {
     }
 
     fn header_ui(&mut self, ui: &mut Ui, rect: Rect, cols: &[Col]) {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::ZERO,
-            Color32::from_rgb(0xF7, 0xFA, 0xFD),
-        );
+        let p = pal(ui);
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, p.panel);
         ui.painter().line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0_f32, BORDER),
+            Stroke::new(1.0_f32, p.border),
         );
-        let mut x = rect.left();
+        // 与行使用同一份横向偏移（上一帧的值），附加列横向滚动时表头跟随。
+        let mut x = rect.left() - self.hscroll;
+        let painter = ui.painter().clone().with_clip_rect(rect);
         let mut target: Option<SortKey> = None;
+        let mut menu_at: Option<Pos2> = None;
         for (index, col) in cols.iter().enumerate() {
             let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(col.width, rect.height()));
+            // 横向滚动后移出视口的列既不绘制也不响应，避免和左侧面板抢点击。
+            if cell.right() <= rect.left() || cell.left() >= rect.right() {
+                x += col.width;
+                continue;
+            }
             let resp = ui.interact(cell, ui.id().with(("nz-head", index)), Sense::click());
             let active = col.key == self.sort;
-            let color = if active { BLUE } else { MUTED };
+            let color = if active { p.accent } else { p.text_muted };
             let mut label = col.label.to_owned();
             if active {
                 label.push(if self.asc { '▲' } else { '▼' });
@@ -1909,7 +2141,7 @@ impl Browser {
             } else {
                 pos2(cell.left() + 8.0, cell.center().y)
             };
-            ui.painter().with_clip_rect(cell).text(
+            painter.text(
                 anchor,
                 if col.right {
                     Align2::RIGHT_CENTER
@@ -1921,18 +2153,67 @@ impl Browser {
                 color,
             );
             if !col.right {
-                ui.painter().line_segment(
+                painter.line_segment(
                     [cell.right_bottom(), cell.right_top()],
-                    Stroke::new(1.0_f32, SEPARATOR),
+                    Stroke::new(1.0_f32, p.separator),
                 );
             }
+            // 表头点击排序；右键弹列开关菜单（与「列 ▾」下拉等价）。
             if resp.clicked() {
                 target = Some(col.key);
             }
+            if resp.secondary_clicked() {
+                menu_at = resp.interact_pointer_pos();
+            }
             x += col.width;
+        }
+        if let Some(pos) = menu_at {
+            self.header_menu = Some(pos);
         }
         if let Some(key) = target {
             self.set_sort(key);
+        }
+    }
+
+    /// 表头右键菜单：勾选详细列表要显示的列（含附加元数据列）。
+    fn header_menu_ui(&mut self, ui: &Ui) {
+        let Some(pos) = self.header_menu else {
+            return;
+        };
+        let p = pal(ui);
+        let ctx = ui.ctx().clone();
+        let area = egui::Area::new(egui::Id::new("nz-browser-columns-menu"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(&ctx, |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(178.0);
+                    ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+                    for key in ALL_COLUMNS {
+                        let mut on = self.column_visible(key);
+                        let label = column_label(key);
+                        if ui
+                            .checkbox(&mut on, egui::RichText::new(label).size(13.0).color(p.text))
+                            .changed()
+                        {
+                            self.set_column_visible(key, on);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("名称列固定显示；附加列按需从归档读取，缺失显示为空")
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+        let rect = area.response.rect;
+        let pressed = ctx.input(|input| input.pointer.any_click());
+        let inside = ctx
+            .pointer_interact_pos()
+            .is_some_and(|pointer| rect.contains(pointer));
+        if (pressed && !inside) || ctx.input(|input| input.key_pressed(Key::Escape)) {
+            self.header_menu = None;
         }
     }
 
@@ -1947,16 +2228,22 @@ impl Browser {
             return;
         }
         let count = self.rows.len();
-        let mut scroll = ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .id_salt("nz-rows-scroll");
+        let total: f32 = cols.iter().map(|col| col.width).sum();
+        // 只有勾选了附加列才启用横向滚动；默认五列布局与原来完全一致。
+        let wide = self.extra_mask != 0;
+        let scroll = if wide {
+            ScrollArea::both()
+        } else {
+            ScrollArea::vertical()
+        };
+        let mut scroll = scroll.auto_shrink([false, false]).id_salt("nz-rows-scroll");
         if self.scroll_reset {
             scroll = scroll.vertical_scroll_offset(0.0);
             self.scroll_reset = false;
         }
-        scroll.show_rows(ui, ROW_H, count, |ui, range| {
+        let out = scroll.show_rows(ui, row_h(ui), count, |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let width = ui.available_width();
+            let width = ui.available_width().max(total);
             ui.set_width(width);
             for index in range {
                 let Some(item) = self.rows.get(index).copied() else {
@@ -1965,6 +2252,8 @@ impl Browser {
                 self.row_ui(ui, index, item, cols, files);
             }
         });
+        // 表头与行共用同一份横向偏移，保证勾选的附加列横向滚动后仍然对齐。
+        self.hscroll = if wide { out.state.offset.x } else { 0.0 };
     }
 
     fn empty_hint(&self, ui: &Ui) {
@@ -1979,7 +2268,7 @@ impl Browser {
             Align2::CENTER_CENTER,
             hint,
             FontId::proportional(14.0),
-            Color32::from_gray(0x9A),
+            pal(ui).text_faint,
         );
     }
 
@@ -2019,36 +2308,41 @@ impl Browser {
 
     fn tile_ui(&mut self, ui: &mut Ui, index: usize, item: RowItem, rect: Rect, files: &[Entry]) {
         let cell = rect.shrink2(vec2(2.0, 2.0));
-        let resp = ui.interact(cell, ui.id().with(("nz-tile", index)), Sense::click());
+        let resp = ui.interact(
+            cell,
+            ui.id().with(("nz-tile", index)),
+            Sense::click_and_drag(),
+        );
         if !ui.is_rect_visible(cell) {
             return;
         }
+        let p = pal(ui);
         let selected = item.as_sel().is_some_and(|sel| self.sel.contains(&sel));
         let painter = ui.painter().clone();
         if selected {
-            painter.rect_filled(cell, CornerRadius::same(5), PALE_SELECTED);
+            painter.rect_filled(cell, CornerRadius::same(5), p.selected);
             painter.rect_stroke(
                 cell,
                 CornerRadius::same(5),
-                Stroke::new(1.0_f32, BLUE.gamma_multiply(0.5)),
+                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5)),
                 StrokeKind::Inside,
             );
         } else if resp.hovered() {
-            painter.rect_filled(cell, CornerRadius::same(5), ROW_HOVER);
+            painter.rect_filled(cell, CornerRadius::same(5), p.hover);
         }
 
-        let (kind, label, color) = self.row_label(item, files);
+        let (kind, label, color) = self.row_label(item, files, &p);
         let icon = Rect::from_center_size(
             pos2(cell.center().x, cell.top() + 8.0 + TILE_ICON * 0.5),
             vec2(TILE_ICON, TILE_ICON),
         );
-        draw_icon(&painter, icon, kind);
+        draw_icon(&painter, icon, kind, &p);
         let text_rect = Rect::from_min_size(
             pos2(cell.left() + 4.0, icon.bottom() + 5.0),
             vec2((cell.width() - 8.0).max(0.0), 34.0),
         );
         if text_rect.width() > 8.0 {
-            let ink = if selected { NAVY } else { color };
+            let ink = if selected { p.text } else { color };
             let galley = painter.layout(
                 label.clone(),
                 FontId::proportional(12.5),
@@ -2069,32 +2363,39 @@ impl Browser {
     }
 
     fn row_ui(&mut self, ui: &mut Ui, index: usize, item: RowItem, cols: &[Col], files: &[Entry]) {
-        let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+        let p = pal(ui);
+        // 行宽取列宽之和：勾选附加列后整行可横向滚动，名称列不会被压缩。
+        let total: f32 = cols.iter().map(|col| col.width).sum();
+        let width = if self.extra_mask != 0 {
+            ui.available_width().max(total)
+        } else {
+            ui.available_width()
+        };
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h(ui)), Sense::click_and_drag());
         if !ui.is_rect_visible(rect) {
             return;
         }
         let selected = item.as_sel().is_some_and(|sel| self.sel.contains(&sel));
         let background = if selected {
-            PALE_SELECTED
+            p.selected
         } else if resp.hovered() {
-            ROW_HOVER
+            p.hover
         } else if index % 2 == 1 {
-            STRIPE
+            p.stripe
         } else {
-            WHITE
+            p.bg
         };
         let painter = ui.painter().clone();
         painter.rect_filled(rect, CornerRadius::ZERO, background);
 
         let name_width = cols.first().map_or(rect.width(), |col| col.width);
         let name_cell = Rect::from_min_size(rect.min, vec2(name_width, rect.height()));
-        let (kind, label, color) = self.row_label(item, files);
+        let (kind, label, color) = self.row_label(item, files, &p);
         let icon = Rect::from_min_size(
             pos2(name_cell.left() + 6.0, rect.center().y - 8.0),
             vec2(16.0, 16.0),
         );
-        draw_icon(&painter, icon, kind);
+        draw_icon(&painter, icon, kind, &p);
         let text_cell = Rect::from_min_max(
             pos2(icon.right() + 7.0, rect.top()),
             pos2(name_cell.right() - 4.0, rect.bottom()),
@@ -2105,7 +2406,7 @@ impl Browser {
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(NAME_FONT),
-                if selected { NAVY } else { color },
+                if selected { p.text } else { color },
             );
         }
 
@@ -2114,16 +2415,16 @@ impl Browser {
             let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(col.width, rect.height()));
             let (text, tint) = match (col.key, item) {
                 (SortKey::Compressed, RowItem::File { idx, .. }) => {
-                    (self.size_text(files[idx].compressed_size), MUTED)
+                    (self.size_text(files[idx].compressed_size), p.text_muted)
                 }
                 (SortKey::Size, RowItem::File { idx, .. }) => {
-                    (self.size_text(files[idx].size), NAVY)
+                    (self.size_text(files[idx].size), p.text)
                 }
-                (SortKey::Compressed, _) | (SortKey::Size, _) => (String::new(), MUTED),
+                (SortKey::Compressed, _) | (SortKey::Size, _) => (String::new(), p.text_muted),
                 (SortKey::Type, RowItem::File { idx, .. }) => {
-                    (kind_label(&files[idx].name, false), MUTED)
+                    (kind_label(&files[idx].name, false), p.text_muted)
                 }
-                (SortKey::Type, _) => (String::from("文件夹"), MUTED),
+                (SortKey::Type, _) => (String::from("文件夹"), p.text_muted),
                 (SortKey::Method, RowItem::File { idx, .. }) => {
                     let method = files[idx].method.trim();
                     (
@@ -2132,11 +2433,15 @@ impl Browser {
                         } else {
                             method.to_owned()
                         },
-                        MUTED,
+                        p.text_muted,
                     )
                 }
-                (SortKey::Method, _) => (String::new(), MUTED),
-                (SortKey::Name, _) => (String::new(), MUTED),
+                (SortKey::Method, _) => (String::new(), p.text_muted),
+                (SortKey::Extra(column), RowItem::File { idx, .. }) => {
+                    (self.extra_cell(idx, column).to_owned(), p.text_muted)
+                }
+                (SortKey::Extra(_), _) => (String::new(), p.text_muted),
+                (SortKey::Name, _) => (String::new(), p.text_muted),
             };
             if !text.is_empty() && cell.width() > 12.0 {
                 painter.clone().with_clip_rect(cell).text(
@@ -2153,7 +2458,13 @@ impl Browser {
         self.item_interaction(ui, &resp, index, item);
     }
 
-    /// 表格行与图标单元格共用的点击语义：点选（Shift/Ctrl）、双击、右键菜单。
+    /// 表格行与图标单元格共用的点击语义：点选（Shift/Ctrl）、双击、右键菜单，
+    /// 以及左键拖动开始时生成的一次性拖出请求。
+    ///
+    /// 拖动是否开始只由 egui 内建的 `drag_started_by` 判定：该标志只在一帧内为真，
+    /// 因此绝不能再叠加距离阈值，否则慢速拖动会永远等不到「同时满足」的那一帧。
+    /// 拖出只在开始时把该行并入选区（与资源管理器一致），不会改动已有的
+    /// Ctrl/Shift 多选；生成请求后仍由 `more` 模块决定是否真正解压，本模块不碰文件系统。
     fn item_interaction(&mut self, ui: &Ui, resp: &egui::Response, index: usize, item: RowItem) {
         let modifiers = ui.input(|input| input.modifiers);
         if resp.clicked() {
@@ -2168,18 +2479,49 @@ impl Browser {
             }
             self.menu = Some((pointer, item));
         }
+        if self.drag.is_some() {
+            return;
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            self.begin_drag(item);
+        }
     }
 
-    fn row_label(&self, item: RowItem, files: &[Entry]) -> (FileKind, String, Color32) {
+    /// 拖动开始时生成一次请求：把被拖的行并入当前选区，再把选区快照交出。
+    ///
+    /// 被拖的行本来就在多选里时选区原样保留；不在时只新增这一项，绝不清空已有的
+    /// Ctrl/Shift 多选。父行不可拖；已有请求时不重复生成（由调用方保证）。
+    fn begin_drag(&mut self, item: RowItem) -> bool {
+        let Some(sel) = item.as_sel() else {
+            return false;
+        };
+        if self.sel.insert(sel) {
+            self.anchor = Some(sel);
+        }
+        self.cursor_row = Some(item);
+        let indices = self.selection();
+        if indices.is_empty() {
+            return false;
+        }
+        self.drag = Some(indices);
+        true
+    }
+
+    fn row_label(
+        &self,
+        item: RowItem,
+        files: &[Entry],
+        p: &Palette,
+    ) -> (FileKind, String, Color32) {
         match item {
-            RowItem::Parent => (FileKind::Folder, String::from(".."), MUTED),
+            RowItem::Parent => (FileKind::Folder, String::from(".."), p.text_muted),
             RowItem::Dir(node) => {
                 let name = self
                     .nodes
                     .get(node)
                     .map(|item| item.name.clone())
                     .unwrap_or_default();
-                (FileKind::Folder, name, NAVY)
+                (FileKind::Folder, name, p.text)
             }
             RowItem::File { node, idx } => {
                 let entry = &files[idx];
@@ -2199,13 +2541,17 @@ impl Browser {
                 } else {
                     leaf
                 };
-                (kind, label, BODY)
+                (kind, label, p.body)
             }
         }
     }
 }
 
 #[cfg(test)]
+// 测试先用 `Default::default()` 取得合法初值再逐字段改写，每个用例只需表达
+// “这一项不同”，比整份结构体字面量更易读，也不会因新增字段而全体失效。
+// 该抑制只作用于测试模块，生产代码保持无 lint 抑制。
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
@@ -2241,7 +2587,7 @@ mod tests {
         browser
             .build_rows(files)
             .into_iter()
-            .map(|row| browser.row_label(row, files).1)
+            .map(|row| browser.row_label(row, files, &theme::palette(false)).1)
             .collect()
     }
 
@@ -2301,11 +2647,18 @@ mod tests {
         assert!(!root_dirs.iter().any(|name| name == "logo.png"));
 
         // 右侧显示纯末级文件名，类型判定与原始索引都不偏移。
-        let (readme_kind, readme_label, _) =
-            browser.row_label(RowItem::File { node: 0, idx: 0 }, &files);
+        let (readme_kind, readme_label, _) = browser.row_label(
+            RowItem::File { node: 0, idx: 0 },
+            &files,
+            &theme::palette(false),
+        );
         assert_eq!(readme_kind, FileKind::Doc);
         assert_eq!(readme_label, "README.md");
-        let (png_kind, png_label, _) = browser.row_label(RowItem::File { node: 0, idx: 1 }, &files);
+        let (png_kind, png_label, _) = browser.row_label(
+            RowItem::File { node: 0, idx: 1 },
+            &files,
+            &theme::palette(false),
+        );
         assert_eq!(png_kind, FileKind::Image);
         assert_eq!(png_label, "logo.png");
         assert_ne!(readme_kind, FileKind::Folder);
@@ -2327,7 +2680,9 @@ mod tests {
                 assert_eq!(node, docs);
                 assert_eq!(idx, 3);
                 assert_eq!(
-                    browser.row_label(RowItem::File { node, idx }, &files).1,
+                    browser
+                        .row_label(RowItem::File { node, idx }, &files, &theme::palette(false))
+                        .1,
                     "guide.md"
                 );
             }
@@ -2581,7 +2936,11 @@ mod tests {
         let (mut browser, _files) = setup(&[("a.txt", 1, false)]);
         assert_eq!(browser.view, ViewMode::Details);
         assert!(browser.tree_visible);
-        assert!(browser.exact_bytes);
+        // 默认易读大小：位 1 为 0，精确字节需要用户主动开启。
+        assert!(!browser.exact_bytes);
+        assert_eq!(browser.view_bits() & 0b10, 0);
+        assert_eq!(browser.size_text(1_234_567), "1.2 MB");
+        assert_eq!(browser.size_text(512), "512 B");
         assert!(!browser.global);
         browser.toggle_details();
         browser.toggle_tree();
@@ -2589,11 +2948,39 @@ mod tests {
         browser.toggle_global_search();
         assert_eq!(browser.view, ViewMode::Icons);
         assert!(!browser.tree_visible);
-        assert!(!browser.exact_bytes);
+        assert!(browser.exact_bytes);
+        assert_eq!(browser.view_bits() & 0b10, 0b10);
+        // 开启后才是千分位精确字节。
+        assert_eq!(browser.size_text(1_234_567), "1,234,567");
         assert!(browser.global);
         browser.focus_search();
         assert!(browser.focus_search);
         assert!(!browser.has_selection());
+    }
+
+    #[test]
+    fn view_bits_default_bit1_off_means_human_sizes() {
+        // 默认视图位：树开（位 0）、精确字节关（位 1）、详细列表（位 2）。
+        let browser = Browser::default();
+        let bits = browser.view_bits();
+        assert_eq!(bits & 0b10, 0, "默认不是精确字节");
+        assert_eq!(bits & (1 << 2), 0, "默认详细列表");
+
+        // 从全 0 之外的最小位图还原：位 1 关闭 => 易读大小。
+        let mut restored = Browser::default();
+        restored.restore_bits(bits);
+        assert!(!restored.exact_bytes);
+        assert_eq!(restored.size_text(2_048), "2.0 KB");
+
+        // 只有显式给出位 1 才切回精确千分位。
+        restored.restore_bits(bits | 0b10);
+        assert!(restored.exact_bytes);
+        assert_eq!(restored.size_text(2_048), "2,048");
+        // 清空归档保留用户偏好，包括默认的易读大小。
+        restored.restore_bits(bits);
+        restored.clear_archive();
+        assert!(!restored.exact_bytes);
+        assert_eq!(restored.view_bits() & 0b10, 0);
     }
 
     #[test]
@@ -2738,6 +3125,188 @@ mod tests {
     }
 
     #[test]
+    fn begin_drag_snapshots_file_and_is_consumed_once() {
+        let (mut browser, _files) = setup(&[
+            ("a.txt", 1, false),
+            ("b.txt", 2, false),
+            ("c.txt", 3, false),
+        ]);
+        let file = RowItem::File { node: 0, idx: 1 };
+        assert!(browser.begin_drag(file));
+        assert_eq!(browser.take_drag(), Some(vec![1]));
+        // 同一请求只能消费一次，绝不重复发起解压。
+        assert_eq!(browser.take_drag(), None);
+        // 拖动的行同时成为选区与光标行，与资源管理器一致。
+        assert_eq!(browser.selection(), vec![1]);
+        assert_eq!(browser.cursor_row, Some(file));
+    }
+
+    #[test]
+    fn begin_drag_on_directory_carries_the_whole_subtree() {
+        let (mut browser, _files) = setup(&[
+            ("dir/", 0, true),
+            ("dir/b/", 0, true),
+            ("dir/b/c.txt", 1, false),
+            ("dir/d.txt", 2, false),
+            ("other.txt", 3, false),
+        ]);
+        let dir = browser.nodes[0].dirs[0];
+        assert!(browser.begin_drag(RowItem::Dir(dir)));
+        assert_eq!(browser.take_drag(), Some(vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn begin_drag_keeps_existing_multi_selection() {
+        let (mut browser, _files) = setup(&[
+            ("a/", 0, true),
+            ("a/x.txt", 1, false),
+            ("b.txt", 2, false),
+            ("c.txt", 3, false),
+        ]);
+        let a = browser.nodes[0].dirs[0];
+        browser.on_row_click(0, false, false);
+        browser.on_row_click(1, false, true);
+        assert_eq!(browser.sel.len(), 2);
+        // 拖的多选里已有的一项：选区原样保留。
+        assert!(browser.begin_drag(RowItem::Dir(a)));
+        assert_eq!(browser.take_drag(), Some(vec![0, 1, 2]));
+        assert_eq!(browser.sel.len(), 2);
+        // 拖的项不在选区里：只新增这一项，绝不清空 Ctrl 多选。
+        assert!(browser.begin_drag(RowItem::File { node: 0, idx: 3 }));
+        assert_eq!(browser.take_drag(), Some(vec![0, 1, 2, 3]));
+        assert_eq!(browser.sel.len(), 3);
+    }
+
+    #[test]
+    fn parent_row_never_starts_a_drag() {
+        let (mut browser, files) = setup(&[("dir/", 0, true), ("dir/a.txt", 1, false)]);
+        let dir = browser.nodes[0].dirs[0];
+        browser.goto(dir);
+        refresh(&mut browser, &files);
+        assert_eq!(browser.rows.first(), Some(&RowItem::Parent));
+        assert!(!browser.begin_drag(RowItem::Parent));
+        assert_eq!(browser.take_drag(), None);
+        // “..” 也不进入选区或光标。
+        assert!(!browser.has_selection());
+        assert_eq!(browser.cursor_row, None);
+    }
+
+    #[test]
+    fn drag_request_is_dropped_when_leaving_the_directory() {
+        let (mut browser, _files) = setup(&[("dir/", 0, true), ("a.txt", 1, false)]);
+        assert!(browser.begin_drag(RowItem::File { node: 0, idx: 1 }));
+        let dir = browser.nodes[0].dirs[0];
+        browser.goto(dir);
+        // 切换目录后旧快照必须作废，绝不能按新目录解压。
+        assert_eq!(browser.take_drag(), None);
+    }
+
+    #[test]
+    fn extra_columns_are_off_by_default_and_toggle_independently() {
+        let (mut browser, _files) = setup(&[("a.txt", 1, false)]);
+        let keys = |browser: &Browser, width: f32| {
+            browser
+                .columns(width)
+                .into_iter()
+                .map(|col| col.key)
+                .collect::<Vec<_>>()
+        };
+        // 默认布局不变：低 5 位全 0，附加列一个都不出现。
+        assert_eq!(browser.extra_mask, 0);
+        assert!(!keys(&browser, 900.0).contains(&SortKey::Extra(0)));
+        browser.set_column_visible(SortKey::Extra(0), true);
+        assert_eq!(browser.extra_mask, 0b00001);
+        assert!(browser.column_visible(SortKey::Extra(0)));
+        assert!(keys(&browser, 900.0).contains(&SortKey::Extra(0)));
+        browser.set_column_visible(SortKey::Extra(4), true);
+        assert_eq!(browser.extra_mask, 0b10001);
+        assert!(keys(&browser, 900.0).contains(&SortKey::Extra(4)));
+        // 窄窗口也保留附加列：名称列仍在，剩下靠横向滚动查看。
+        assert!(keys(&browser, 400.0).contains(&SortKey::Extra(0)));
+        browser.set_column_visible(SortKey::Extra(0), false);
+        assert_eq!(browser.extra_mask, 0b10000);
+        assert!(!keys(&browser, 900.0).contains(&SortKey::Extra(0)));
+        // 越界索引被忽略，绝不写坏掩码。
+        browser.set_column_visible(SortKey::Extra(9), true);
+        assert_eq!(browser.extra_mask, 0b10000);
+    }
+
+    #[test]
+    fn extra_column_sort_uses_loaded_rows_and_orders_missing_last() {
+        let (mut browser, files) = setup(&[
+            ("a.txt", 1, false),
+            ("b.txt", 2, false),
+            ("c.txt", 3, false),
+        ]);
+        browser.set_column_visible(SortKey::Extra(0), true);
+        // 未加载：全部为空串，排序退回名称顺序且不 panic。
+        browser.set_sort(SortKey::Extra(0));
+        refresh(&mut browser, &files);
+        assert_eq!(
+            names(&browser, &files),
+            vec!["a.txt".to_owned(), "b.txt".to_owned(), "c.txt".to_owned()]
+        );
+        // 加载后按原始索引取值：b 最旧、c 最新。
+        browser.extra = Some(Arc::new(vec![
+            [
+                String::from("2024-01-02"),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            [
+                String::from("2023-05-01"),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+            [
+                String::from("2025-09-09"),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+        ]));
+        refresh(&mut browser, &files);
+        assert_eq!(
+            names(&browser, &files),
+            vec!["b.txt".to_owned(), "a.txt".to_owned(), "c.txt".to_owned()]
+        );
+        assert_eq!(browser.extra_cell(1, 0), "2023-05-01");
+        // 缺失索引/未知列一律空串，绝不去碰实际文件。
+        assert_eq!(browser.extra_cell(9, 0), "");
+        assert_eq!(browser.extra_cell(0, 9), "");
+    }
+
+    #[test]
+    fn rebuild_drops_extra_cache_for_a_new_archive() {
+        let mut browser = Browser::default();
+        let files = [entry("a.txt", 1, false)];
+        browser.rebuild("a.zip", &files);
+        browser.set_column_visible(SortKey::Extra(2), true);
+        browser.extra = Some(Arc::new(vec![[
+            String::new(),
+            String::new(),
+            String::from("DEADBEEF"),
+            String::new(),
+            String::new(),
+        ]]));
+        assert_eq!(browser.extra_cell(0, 2), "DEADBEEF");
+        let other = [entry("b.txt", 2, false)];
+        browser.rebuild("b.zip", &other);
+        // 换包后旧索引失效，必须清空缓存（显示为空而不是串行）。
+        assert!(browser.extra.is_none());
+        assert_eq!(browser.extra_cell(0, 2), "");
+        assert_eq!(
+            browser.extra_mask, 0b00100,
+            "列开关属于用户偏好，不随换包重置"
+        );
+    }
+
+    #[test]
     fn both_views_render_without_panicking() {
         let files = [
             entry("dir/", 0, true),
@@ -2823,6 +3392,103 @@ mod tests {
         assert_eq!(kind_label("x", true), "文件夹");
         assert_eq!(file_kind("a.zip"), FileKind::Archive);
         assert_eq!(file_kind("b.png"), FileKind::Image);
+    }
+
+    #[test]
+    fn theme_switch_recolors_browser_without_rebuild() {
+        // 同一帧逻辑下切主题：行模型不重建，颜色随全局 Visuals 改变。
+        let files = [entry("dir/", 0, true), entry("a.txt", 1, false)];
+        let ctx = egui::Context::default();
+        let mut browser = Browser::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+            ..Default::default()
+        };
+        for dark in [false, true] {
+            let opt = crate::options::Options {
+                dark,
+                ..crate::options::Options::default()
+            };
+            theme::apply(&ctx, &opt);
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    browser.show(ui, Path::new("demo.zip"), &files);
+                });
+            });
+            let p = Palette::current(&ctx);
+            assert_eq!(p.dark, dark);
+            assert_eq!(browser.rows.len(), 2, "切主题不应重建可见行");
+            assert_eq!(browser.current_dir(), "");
+        }
+    }
+
+    #[test]
+    fn row_heights_follow_apply_and_scale_with_font() {
+        let ctx = egui::Context::default();
+        // 未应用设置：默认值。
+        assert_eq!(theme::row_height(&ctx), 26.0);
+        let mut opt = crate::options::Options::default();
+        opt.row_height = 40;
+        opt.font_size = 21;
+        theme::apply(&ctx, &opt);
+        assert_eq!(theme::row_height(&ctx), 40.0);
+        assert_eq!(theme::tree_height(&ctx), 41.0);
+        // 21/14 字号把 egui 点放大 1.5 倍：实际屏幕行高随之等比放大。
+        // egui 0.33 的缩放请求要到下一帧才生效，先推进一帧再断言。
+        let native = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or(1.0);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(native),
+                ..Default::default()
+            },
+        );
+        let _ = ctx.run(raw.clone(), |_| {});
+        assert!((ctx.pixels_per_point() - native * 1.5).abs() < 0.01);
+        // 重复应用不累乘：仍按原生缩放 × 1.5。
+        theme::apply(&ctx, &opt);
+        let _ = ctx.run(raw, |_| {});
+        assert!((ctx.pixels_per_point() - native * 1.5).abs() < 0.01);
+        // 详情行与表头用同一换算：show_rows 的行高与 tree_height 保持 1 点差。
+        assert!((theme::tree_height(&ctx) - theme::row_height(&ctx) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn dark_palette_replaces_all_fixed_browser_colors() {
+        // 曾经的固定浅色常量 → 调色板槽位；深色模式下与深色背景对比达标。
+        let p = theme::palette(true);
+        for (slot, old_light) in [
+            (p.bg, Color32::WHITE),
+            (p.border, Color32::from_rgb(0xDF, 0xE6, 0xEE)),
+            (p.text, Color32::from_rgb(0x1B, 0x2B, 0x3C)),
+            (p.body, Color32::from_rgb(0x2B, 0x35, 0x40)),
+            (p.text_muted, Color32::from_rgb(0x5E, 0x6E, 0x7E)),
+            (p.selected, Color32::from_rgb(0xD6, 0xE9, 0xFB)),
+            (p.hover, Color32::from_rgb(0xF0, 0xF7, 0xFE)),
+            (p.stripe, Color32::from_rgb(0xFC, 0xFE, 0xFF)),
+            (p.separator, Color32::from_rgb(0xEC, 0xF1, 0xF7)),
+        ] {
+            assert_ne!(slot, old_light, "深色模式不应沿用浅色值 {old_light:?}");
+        }
+        assert!(theme::contrast_ratio(p.text, p.bg) >= 3.0);
+        assert!(theme::contrast_ratio(p.body, p.stripe) >= 3.0);
+        // 文本落在选中/悬停底上仍清晰。
+        assert!(theme::contrast_ratio(p.text, p.selected) >= 3.0);
+        assert!(theme::contrast_ratio(p.text_muted, p.hover) >= 3.0);
+        // 图标装饰色经 adapt 兜底后也保持可读。
+        for color in [
+            Color32::from_rgb(0x2E, 0xA0, 0x6B),
+            Color32::from_rgb(0x3B, 0x7B, 0xD8),
+            Color32::from_rgb(0x7A, 0x8A, 0x99),
+        ] {
+            assert!(theme::contrast_ratio(p.adapt(color), p.bg) >= 3.0);
+        }
     }
 
     #[test]

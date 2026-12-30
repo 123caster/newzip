@@ -14,7 +14,12 @@
 //! 时间戳和额外字段都不重新编码；包注释默认按原始字节保留，只有
 //! [`Change::Comment`] 才会重写。
 //!
-//! 只接受普通 `.zip` 文件：加密条目、非 Stored/Deflated 的压缩方法、不安全的包内路径、
+//! 加密条目只读：含加密条目的包可以编辑，但加密条目会自动原样搬运（加密标志、
+//! AES 校验值与压缩数据都不解密、不重编码），针对它们的删除、改名与替换一律
+//! 拒绝；新增与替换的条目不会加密。整条链路都不需要密码，因此也没有任何密码
+//! 被读入内存或写入磁盘。
+//!
+//! 只接受普通 `.zip` 文件：非 Stored/Deflated 的未加密条目、不安全的包内路径、
 //! 符号链接/重解析点、重名或仅大小写不同的条目、文件与目录的父子冲突、与调用方
 //! 传入快照不一致的条目，以及编辑期间被其他程序改动过的包，都会在写盘前被拒绝。
 
@@ -79,6 +84,8 @@ struct SourceEntry {
     compressed_size: u64,
     crc: u32,
     method: String,
+    /// 加密条目只读：可以原样搬运，但不能删除、改名或替换。
+    encrypted: bool,
 }
 
 /// 待追加的新条目。
@@ -236,8 +243,12 @@ fn open_archive(archive: &Path) -> Result<ZipArchive<BufReader<File>>> {
 
 /// 校验原包并快照每个条目。
 ///
-/// 拒绝重名（含仅大小写不同）、加密条目、符号链接、无法识别的压缩方法、
+/// 拒绝重名（含仅大小写不同）、符号链接、无法识别的未加密压缩方法、
 /// 不安全路径、声明了数据的目录条目，以及超过条目数/总大小上限的包。
+///
+/// 加密条目不再让整包拒绝编辑：它们被标记为只读，由各计划函数拒绝针对它们的
+/// 写操作，写盘时原样搬运。加密条目的压缩方法来自 AES extra field，不能按普通
+/// 条目的白名单判断；它的数据不参与重新编码，因此这里也不再校验方法。
 fn preflight(zip: &mut ZipArchive<BufReader<File>>, archive: &Path) -> Result<Vec<SourceEntry>> {
     let count = zip.len();
     if count > MAX_ENTRIES {
@@ -259,20 +270,24 @@ fn preflight(zip: &mut ZipArchive<BufReader<File>>, archive: &Path) -> Result<Ve
             .by_index_raw(index)
             .with_context(|| format!("读取 {} 的第 {index} 个条目失败", archive.display()))?;
         let raw_name = entry.name()?.into_owned();
-        if entry.encrypted() {
-            bail!("条目 {raw_name:?} 已加密，不支持编辑加密压缩包");
-        }
         if entry.is_symlink() {
             bail!("条目 {raw_name:?} 是符号链接，不支持编辑");
         }
-        if !matches!(
-            entry.compression(),
-            CompressionMethod::Stored | CompressionMethod::Deflated
-        ) {
+        // 加密条目只读：数据不解密、不重编码，压缩方法由 AES extra field 决定，
+        // 不能套用未加密条目的白名单。
+        let encrypted = entry.encrypted();
+        if !encrypted
+            && !matches!(
+                entry.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            )
+        {
             bail!("条目 {raw_name:?} 使用了不支持的压缩方法，拒绝编辑");
         }
         let is_dir = entry.is_dir();
-        if is_dir && entry.size() > 0 {
+        // 加密目录条目同样只读，但它不携带明文，声明大小对读取没有影响，
+        // 因此只在未加密目录上坚持「目录不能有数据」。
+        if is_dir && !encrypted && entry.size() > 0 {
             bail!(
                 "目录条目 {raw_name:?} 声明了 {} 字节数据，拒绝编辑",
                 entry.size()
@@ -307,6 +322,7 @@ fn preflight(zip: &mut ZipArchive<BufReader<File>>, archive: &Path) -> Result<Ve
             compressed_size: entry.compressed_size(),
             crc: entry.crc32(),
             method: format!("{:?}", entry.compression()),
+            encrypted,
         });
     }
 
@@ -422,6 +438,9 @@ fn plan_add(entries: &[SourceEntry], archive: &Path, dir: &str, paths: &[PathBuf
 }
 
 /// 删除：索引必须在范围内且不重复，被删目录的全部后代也必须一并删除。
+///
+/// 加密条目只读：删到加密条目（或含加密后代的目录）时整次删除被拒绝，
+/// 绝不出现「删了一半、留下一个读不出来的包」的结果。
 fn plan_delete(entries: &[SourceEntry], indices: &[usize]) -> Result<Plan> {
     if indices.is_empty() {
         bail!("Delete 至少需要一个条目索引");
@@ -434,6 +453,17 @@ fn plan_delete(entries: &[SourceEntry], indices: &[usize]) -> Result<Plan> {
         if std::mem::replace(&mut removed[index], true) {
             bail!("条目索引 {index} 重复");
         }
+    }
+    if let Some(read_only) = entries
+        .iter()
+        .enumerate()
+        .find(|(index, _)| removed[*index] && entry_is_encrypted(entries, *index))
+        .map(|(_, entry)| entry)
+    {
+        bail!(
+            "条目 {} 已加密，加密条目只读，不能删除（可先解除加密或新建未加密的包）",
+            read_only.rel
+        );
     }
 
     let removed_keys: HashSet<String> = entries
@@ -474,6 +504,9 @@ fn plan_delete(entries: &[SourceEntry], indices: &[usize]) -> Result<Plan> {
 }
 
 /// 改名：`from`/`to` 必须同父目录，目标目录带上全部后代（含隐式目录）。
+///
+/// 只读规则与删除一致：改名会改动条目名，含加密条目（或加密后代）的整棵子树
+/// 都拒绝移动。同一父目录内其它未加密条目照常可以改名。
 fn plan_rename(entries: &[SourceEntry], from: &str, to: &str) -> Result<Plan> {
     let from = normalize_rel(from, false)?;
     let to = normalize_rel(to, false)?;
@@ -495,6 +528,9 @@ fn plan_rename(entries: &[SourceEntry], from: &str, to: &str) -> Result<Plan> {
         } else {
             continue;
         };
+        if entry.encrypted {
+            bail!("条目 {} 已加密，加密条目只读，不能改名", entry.rel);
+        }
         rel_of_name(&new_rel).with_context(|| format!("重命名目标路径不安全: {new_rel}"))?;
         names[index] = Some(if entry.is_dir {
             format!("{new_rel}/")
@@ -560,12 +596,18 @@ fn plan_comment(entries: &[SourceEntry], text: &str) -> Result<Plan> {
 }
 
 /// 替换：按原始索引重写单个文件条目的内容，名称、顺序与注释都不变。
+///
+/// 加密条目的内容无法在不解密的前提下重写（重写会丢掉加密标志并留下明文），
+/// 因此一律拒绝；未加密条目照常替换。
 fn plan_replace(entries: &[SourceEntry], index: usize, bytes: Vec<u8>) -> Result<Plan> {
     let entry = entries
         .get(index)
         .ok_or_else(|| anyhow!("条目索引 {index} 超出范围（共 {} 条）", entries.len()))?;
     if entry.is_dir {
         bail!("条目索引 {index} 是目录，不能替换内容: {}", entry.rel);
+    }
+    if entry.encrypted {
+        bail!("条目 {} 已加密，加密条目只读，不能替换内容", entry.rel);
     }
     if bytes.len() > MAX_REPLACE {
         bail!(
@@ -587,6 +629,50 @@ fn keep_all(entries: &[SourceEntry]) -> Vec<Option<String>> {
         .iter()
         .map(|entry| Some(entry.raw_name.clone()))
         .collect()
+}
+
+/// 加密条目及其加密后代都视为不可写：目录本身不加密，但删掉/改名一个含加密
+/// 后代的目录同样会让加密条目跟着移动或消失。
+fn entry_is_encrypted(entries: &[SourceEntry], index: usize) -> bool {
+    let Some(target) = entries.get(index) else {
+        return false;
+    };
+    if target.encrypted {
+        return true;
+    }
+    if !target.is_dir {
+        return false;
+    }
+    let prefix = format!("{}/", target.rel);
+    entries
+        .iter()
+        .any(|entry| entry.encrypted && entry.rel.starts_with(prefix.as_str()))
+}
+
+/// 供界面预检：按 `encrypted`（逐条是否加密）给出每个条目是否只读。
+///
+/// 规则与写盘时完全一致：加密条目本身只读，含加密后代的目录同样只读。
+/// 只读中央目录的元数据，不解压、不需要密码；界面据此在弹出确认框之前
+/// 就明确拒绝，而不是让用户确认完才失败。
+pub fn read_only_entries(files: &[crate::Entry], encrypted: &[bool]) -> Vec<bool> {
+    let mut read_only: Vec<bool> = files
+        .iter()
+        .enumerate()
+        .map(|(index, _)| encrypted.get(index).copied().unwrap_or(false))
+        .collect();
+    for (index, entry) in files.iter().enumerate() {
+        if !entry.is_dir || read_only[index] {
+            continue;
+        }
+        let prefix = format!("{}/", entry.name.trim_end_matches(['/', '\\']));
+        let prefix = prefix.to_lowercase();
+        if files.iter().enumerate().any(|(inner, other)| {
+            read_only[inner] && other.name.to_lowercase().starts_with(prefix.as_str())
+        }) {
+            read_only[index] = true;
+        }
+    }
+    read_only
 }
 
 /// 排序新增条目并校验最终布局：条目数、总大小、重名与父子冲突。
@@ -1040,6 +1126,45 @@ mod tests {
     fn content(archive: &Path, name: &str) -> Vec<u8> {
         let index = index_of(archive, name);
         crate::read_entry(archive, index, None, 1 << 20).unwrap()
+    }
+
+    const PASSWORD: &str = "correct horse battery staple";
+
+    /// 混合包夹具：一个 AES-256 加密条目 + 若干未加密条目。
+    fn write_mixed_zip(path: &Path, plain: &[(&str, &[u8])]) -> Vec<crate::Entry> {
+        let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+        let secret = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .with_aes_encryption(zip::AesMode::Aes256, PASSWORD);
+        zip.start_file("secret.txt", secret).unwrap();
+        zip.write_all(b"top secret").unwrap();
+        for (name, data) in plain {
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let _ = zip.finish().unwrap();
+        crate::list(path).unwrap()
+    }
+
+    /// 读出加密条目的明文（测试专用：只在内存里使用固定口令，绝不落盘）。
+    fn decrypt(archive: &Path, name: &str) -> String {
+        let index = index_of(archive, name);
+        let bytes = crate::read_entry(archive, index, Some(PASSWORD), 1 << 20).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// 加密条目的原始密文字节（不读中央目录之外的任何东西）。
+    fn raw_bytes(archive: &Path, name: &str) -> Vec<u8> {
+        let mut zip = ZipArchive::new(fs::File::open(archive).unwrap()).unwrap();
+        let index = (0..zip.len())
+            .find(|i| zip.by_index_raw(*i).unwrap().name().unwrap() == name)
+            .unwrap();
+        let mut entry = zip.by_index_raw(index).unwrap();
+        let mut out = Vec::new();
+        io::copy(&mut entry, &mut out).unwrap();
+        out
     }
 
     #[test]
@@ -1585,5 +1710,164 @@ mod tests {
         fs::write(&other, b"anything").unwrap();
         let err = comment(&other).unwrap_err();
         assert!(err.to_string().contains(".zip"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn mixed_archive_edits_plain_entries_and_keeps_encrypted_bytes() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("mixed.zip");
+        let entries = write_mixed_zip(&archive, &[("a.txt", b"alpha"), ("b.txt", b"beta")]);
+        let secret_before = raw_bytes(&archive, "secret.txt");
+        let secret_index = index_of(&archive, "secret.txt");
+        assert_eq!(decrypt(&archive, "secret.txt"), "top secret");
+
+        // 删除并新增未加密条目：加密条目原样搬运。
+        let delete: Vec<usize> = vec![index_of(&archive, "b.txt")];
+        apply(&archive, &entries, Change::Delete(delete)).unwrap();
+        assert_eq!(names(&archive), vec!["a.txt", "secret.txt"]);
+
+        let fresh = td.path().join("c.txt");
+        fs::write(&fresh, b"gamma").unwrap();
+        let entries = crate::list(&archive).unwrap();
+        apply(
+            &archive,
+            &entries,
+            Change::Add {
+                dir: String::new(),
+                paths: vec![fresh],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(names(&archive), vec!["a.txt", "c.txt", "secret.txt"]);
+        assert_eq!(content(&archive, "a.txt"), b"alpha");
+        assert_eq!(content(&archive, "c.txt"), b"gamma");
+        // 加密条目的密文字节、索引位置与明文都完全不变，口令也仍然有效。
+        assert_eq!(raw_bytes(&archive, "secret.txt"), secret_before);
+        assert_eq!(index_of(&archive, "secret.txt"), secret_index);
+        assert_eq!(decrypt(&archive, "secret.txt"), "top secret");
+        // 新增的条目不带加密标志。
+        let flags = crate::zip_encryption_flags(&archive).unwrap();
+        let fresh_index = index_of(&archive, "c.txt");
+        assert!(!flags[fresh_index]);
+        assert!(flags[secret_index]);
+    }
+
+    #[test]
+    fn encrypted_entries_reject_delete_rename_and_replace() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("mixed.zip");
+        let entries = write_mixed_zip(&archive, &[("a.txt", b"alpha")]);
+        let before = fs::read(&archive).unwrap();
+        let secret = index_of(&archive, "secret.txt");
+        let plain = index_of(&archive, "a.txt");
+
+        let err = apply(&archive, &entries, Change::Delete(vec![secret])).unwrap_err();
+        assert!(err.to_string().contains("加密条目只读"), "{err}");
+        let err = apply(
+            &archive,
+            &entries,
+            Change::Rename {
+                from: "secret.txt".to_owned(),
+                to: "moved.txt".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("加密条目只读"), "{err}");
+        let err = apply(
+            &archive,
+            &entries,
+            Change::Replace {
+                index: secret,
+                bytes: b"plaintext".to_vec(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("加密条目只读"), "{err}");
+        assert_eq!(fs::read(&archive).unwrap(), before);
+
+        // 未加密条目照常可改名、可替换；加密条目依旧可解密。
+        apply(
+            &archive,
+            &entries,
+            Change::Rename {
+                from: "a.txt".to_owned(),
+                to: "renamed.txt".to_owned(),
+            },
+        )
+        .unwrap();
+        let entries = crate::list(&archive).unwrap();
+        let renamed = index_of(&archive, "renamed.txt");
+        apply(
+            &archive,
+            &entries,
+            Change::Replace {
+                index: renamed,
+                bytes: b"changed".to_vec(),
+            },
+        )
+        .unwrap();
+        assert_eq!(content(&archive, "renamed.txt"), b"changed");
+        assert_eq!(decrypt(&archive, "secret.txt"), "top secret");
+        assert!(plain != secret);
+    }
+
+    #[test]
+    fn a_directory_holding_an_encrypted_entry_is_read_only() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("nested.zip");
+        let mut zip = ZipWriter::new(fs::File::create(&archive).unwrap());
+        let dir = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.add_directory("keep/", dir).unwrap();
+        let secret = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .with_aes_encryption(zip::AesMode::Aes256, PASSWORD);
+        zip.start_file("keep/inner.txt", secret).unwrap();
+        zip.write_all(b"hidden").unwrap();
+        let plain = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("keep/plain.txt", plain).unwrap();
+        zip.write_all(b"visible").unwrap();
+        let _ = zip.finish().unwrap();
+
+        let entries = crate::list(&archive).unwrap();
+        let flags = crate::zip_encryption_flags(&archive).unwrap();
+        let read_only = read_only_entries(&entries, &flags);
+        let dir_index = index_of(&archive, "keep/");
+        assert!(read_only[dir_index], "含加密后代的目录必须只读");
+        assert!(
+            !read_only[index_of(&archive, "keep/plain.txt")],
+            "同级未加密文件仍可编辑"
+        );
+
+        // 删除整个目录（含后代索引）会被拒绝；改名目录同样会被拒绝。
+        let all: Vec<usize> = (0..entries.len()).collect();
+        let before = fs::read(&archive).unwrap();
+        assert!(apply(&archive, &entries, Change::Delete(all)).is_err());
+        assert!(
+            apply(
+                &archive,
+                &entries,
+                Change::Rename {
+                    from: "keep".to_owned(),
+                    to: "moved".to_owned(),
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&archive).unwrap(), before);
+
+        // 目录内的未加密文件仍可单独替换。
+        let index = index_of(&archive, "keep/plain.txt");
+        apply(
+            &archive,
+            &entries,
+            Change::Replace {
+                index,
+                bytes: b"edited".to_vec(),
+            },
+        )
+        .unwrap();
+        assert_eq!(content(&archive, "keep/plain.txt"), b"edited");
+        assert_eq!(decrypt(&archive, "keep/inner.txt"), "hidden");
     }
 }

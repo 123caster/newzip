@@ -3,11 +3,13 @@
 //! 由 `newzip-gui.rs` 以 `#[path = "desktop/integration.rs"] mod integration;` 挂载；
 //! 下面所有函数只应在用户点击 GUI 按钮时调用，启动流程不会自动执行。
 //!
-//! 除原有的「使用 NewZip 打开」与「打开方式」候选外，注册还包含两个**只登记草稿**的
-//! 右键命令：文件与文件夹的「使用 NewZip 压缩…」（`--pack "%1"`），以及已支持压缩包
-//! 扩展名的「使用 NewZip 解压…」（`--extract "%1"`）。两者都只会把路径交给 GUI 现有
-//! 的 `jobs.pack` / `jobs.extract` 草稿，由用户自己选目录并确认，绝不自动压缩或解压，
-//! 也不传递任何删除开关、不执行目标程序。
+//! 除原有的「使用 NewZip 打开」与「打开方式」候选外，注册还包含只登记草稿的右键命令：
+//! 文件与文件夹的「使用 NewZip 压缩…」（`--pack "%1"`）、「添加到已有 ZIP…」
+//! （`--append-zip "%1"`），以及已支持压缩包扩展名的「使用 NewZip 解压…」
+//! （`--extract "%1"`）、「使用 NewZip 解压到此处」（`--extract-here "%1"`）和
+//! 「解压到同名文件夹」（`--extract-named "%1"`）。所有命令都只把路径交给 GUI 的
+//! 草稿或确认面板，由用户自己选目录/目标并确认，绝不自动压缩、解压或追加，也不传递
+//! 任何删除开关、不执行目标程序。
 //!
 //! 硬性约束（改动前请确认仍然满足）：
 //! * 只在 HKCU 下写入 NewZip 独有的键值；不替换系统默认程序，不写 `UserChoice`，
@@ -26,6 +28,67 @@ pub(super) const PACK_SWITCH: &str = "--pack";
 /// 「使用 NewZip 解压…」登记的命令行开关；GUI 启动解析必须与此完全一致。
 pub(super) const EXTRACT_SWITCH: &str = "--extract";
 
+/// 「使用 NewZip 解压到此处」登记的命令行开关；只打开解压面板并预填目标目录。
+pub(super) const EXTRACT_HERE_SWITCH: &str = "--extract-here";
+
+/// 「解压到同名文件夹」登记的命令行开关；只登记解压草稿，仍需用户确认。
+pub(super) const EXTRACT_NAMED_SWITCH: &str = "--extract-named";
+
+/// 「添加到已有 ZIP…」登记的命令行开关；只打开 ZIP 选择与追加确认。
+pub(super) const APPEND_ZIP_SWITCH: &str = "--append-zip";
+
+/// 「按预设压缩…」登记的命令行开关；后面必须再跟一个 1 起的预设编号。
+///
+/// 菜单只传编号与路径，绝不传方案内容或命令文本；编号在主程序里对照
+/// `presets::load()` 校验，越界或文件损坏一律拒绝。
+pub(super) const PRESET_SWITCH: &str = "--pack-preset";
+
+/// 预设编号的允许范围（与 `presets::MAX_PRESETS` 一致，1 起编号）。
+pub(super) const PRESET_MIN: u32 = 1;
+pub(super) const PRESET_MAX: u32 = super::presets::MAX_PRESETS as u32;
+
+/// 校验预设编号在 1..=8 内；越界即拒绝，绝不写进注册表或命令行。
+pub(super) fn validate_preset_number(number: u32) -> Result<(), String> {
+    if (PRESET_MIN..=PRESET_MAX).contains(&number) {
+        Ok(())
+    } else {
+        Err(format!("预设编号 {number} 超出 {PRESET_MIN}–{PRESET_MAX}"))
+    }
+}
+
+/// 按预设压缩的 verb 名前缀：`NewZip.PackPreset1` … `NewZip.PackPreset8`。
+pub(super) fn preset_verb(number: u32) -> String {
+    format!("NewZip.PackPreset{number}")
+}
+
+/// 按预设压缩的菜单文字：`使用预设 1 压缩（发邮件用 ZIP）`。
+///
+/// `name` 来自本地预设文件，这里只用于显示；写注册表前已由
+/// [`plan::preset_label`] 去掉控制字符并截断，避免把任意文本拼进键名或命令。
+pub(super) fn preset_label(number: u32, name: &str) -> String {
+    let clean = sanitize_label(name);
+    if clean.is_empty() {
+        format!("使用预设 {number} 压缩…")
+    } else {
+        format!("使用预设 {number} 压缩（{clean}）")
+    }
+}
+
+/// 菜单文字清洗：去掉控制字符与换行，最长保留 40 个字符。
+fn sanitize_label(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.chars().count() >= 40 {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+
 /// 应用显示名，同时是 `RegisteredApplications` 下的值名。
 const APP_NAME: &str = "NewZip";
 
@@ -39,6 +102,31 @@ const PROGID: &str = "NewZip.NewZip";
 /// 不碰系统默认程序与 `UserChoice`；发现其他路径已经注册过 NewZip 时不做任何修改并报错。
 pub(super) fn install() -> Result<(), String> {
     imp::install()
+}
+
+/// 只注册用户选中的扩展名（严格取自 `plan::EXTENSIONS` 白名单，空列表直接拒绝）：
+/// 始终登记独有 ProgID、「打开方式」候选、Capabilities 与 RegisteredApplications；
+/// `menu` 控制是否写右键菜单（含只登记草稿的压缩/追加/解压命令），
+/// `icon` 控制是否写 DefaultIcon 与各菜单图标。
+///
+/// 与 [`install`] 一样不碰系统默认程序与 `UserChoice`；写入前先做只读所有权检查，
+/// 发现其他路径的 NewZip 注册就整体放弃。非 Windows 平台保留同样的接口，调用即返回错误。
+pub(super) fn install_selected(extensions: &[&str], menu: bool, icon: bool) -> Result<(), String> {
+    imp::install_selected(extensions, menu, icon)
+}
+
+/// 同 [`install_selected`]，并登记自定义右键预设菜单。
+///
+/// `presets` 为 `(编号, 菜单文字)`，编号从 1 起；菜单只写 `--pack-preset <编号> "%1"`，
+/// 不写任何方案内容。空列表等价于 [`install_selected`]。写入前先移除本安装已登记的
+/// 旧预设 verb，避免删掉一条预设后菜单里留下指向不存在编号的项。
+pub(super) fn install_selected_with_presets(
+    extensions: &[&str],
+    menu: bool,
+    icon: bool,
+    presets: &[(u32, String)],
+) -> Result<(), String> {
+    imp::install_selected_with_presets(extensions, menu, icon, presets)
 }
 
 /// 只删除本安装自己写入的注册表项：每个键都要核对 `command` 值仍指向当前 exe，
@@ -82,6 +170,30 @@ mod imp {
         Err(unsupported())
     }
 
+    /// 非 Windows 平台没有注册表；先做与 Windows 一致的入参校验，再报告不支持。
+    pub(super) fn install_selected(
+        extensions: &[&str],
+        menu: bool,
+        icon: bool,
+    ) -> Result<(), String> {
+        let _ = (menu, icon);
+        if extensions.is_empty() {
+            return Err("至少选择一个扩展名才能注册".to_owned());
+        }
+        Err(unsupported())
+    }
+
+    /// 非 Windows 平台没有注册表；与安装入口一样先校验入参，再报告不支持。
+    pub(super) fn install_selected_with_presets(
+        extensions: &[&str],
+        menu: bool,
+        icon: bool,
+        presets: &[(u32, String)],
+    ) -> Result<(), String> {
+        let _ = presets;
+        Self::install_selected(extensions, menu, icon)
+    }
+
     pub(super) fn uninstall() -> Result<(), String> {
         Err(unsupported())
     }
@@ -110,7 +222,10 @@ mod imp {
 mod plan {
     use std::path::{Path, PathBuf};
 
-    use super::{APP_NAME, EXTRACT_SWITCH, PACK_SWITCH, PROGID};
+    use super::{
+        APP_NAME, APPEND_ZIP_SWITCH, EXTRACT_HERE_SWITCH, EXTRACT_NAMED_SWITCH, EXTRACT_SWITCH,
+        PACK_SWITCH, PROGID,
+    };
 
     /// 右键菜单文字。
     pub(super) const OPEN_LABEL: &str = "使用 NewZip 打开";
@@ -121,11 +236,29 @@ mod plan {
     /// 「使用 NewZip 解压…」菜单文字：只登记解压草稿，由用户选父文件夹后确认。
     pub(super) const EXTRACT_LABEL: &str = "使用 NewZip 解压…";
 
+    /// 「使用 NewZip 解压到此处」菜单文字：打开解压面板并预填压缩包所在目录。
+    pub(super) const EXTRACT_HERE_LABEL: &str = "使用 NewZip 解压到此处";
+
+    /// 「解压到同名文件夹」菜单文字：只在解压草稿里预填目标，仍需用户确认。
+    pub(super) const EXTRACT_NAMED_LABEL: &str = "解压到同名文件夹";
+
+    /// 「添加到已有 ZIP…」菜单文字：先选目标 ZIP，成功加载后才进入追加确认。
+    pub(super) const APPEND_LABEL: &str = "添加到已有 ZIP…";
+
     /// 文件与文件夹共用的压缩 verb 键名（NewZip 独有，不含安装路径）。
     pub(super) const PACK_VERB: &str = "NewZip.Pack";
 
     /// 压缩包扩展名上的解压 verb 键名（NewZip 独有，不含安装路径）。
     pub(super) const EXTRACT_VERB: &str = "NewZip.Extract";
+
+    /// 压缩包扩展名上的「解压到此处」verb 键名。
+    pub(super) const EXTRACT_HERE_VERB: &str = "NewZip.ExtractHere";
+
+    /// 压缩包扩展名上的「解压到同名文件夹」verb 键名。
+    pub(super) const EXTRACT_NAMED_VERB: &str = "NewZip.ExtractNamed";
+
+    /// 文件与文件夹共用的「添加到已有 ZIP…」verb 键名。
+    pub(super) const APPEND_VERB: &str = "NewZip.AppendZip";
 
     /// ProgID 的显示名。
     pub(super) const PROGID_DESCRIPTION: &str = "NewZip 压缩包";
@@ -198,6 +331,62 @@ mod plan {
     /// 单个受支持压缩包扩展名的「使用 NewZip 解压…」verb 键。
     pub(super) fn extract_verb_key(ext: &str) -> String {
         format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{EXTRACT_VERB}")
+    }
+
+    /// 单个受支持压缩包扩展名的「使用 NewZip 解压到此处」verb 键。
+    pub(super) fn extract_here_verb_key(ext: &str) -> String {
+        format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{EXTRACT_HERE_VERB}")
+    }
+
+    /// 单个受支持压缩包扩展名的「解压到同名文件夹」verb 键。
+    pub(super) fn extract_named_verb_key(ext: &str) -> String {
+        format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{EXTRACT_NAMED_VERB}")
+    }
+
+    /// 任意文件的「添加到已有 ZIP…」verb 键；`*` 类别只作用于文件，不改默认程序。
+    pub(super) fn append_file_verb_key() -> String {
+        format!(r"Software\Classes\*\shell\{APPEND_VERB}")
+    }
+
+    /// 文件夹的「添加到已有 ZIP…」verb 键。
+    pub(super) fn append_directory_verb_key() -> String {
+        format!(r"Software\Classes\Directory\shell\{APPEND_VERB}")
+    }
+
+    /// 任意文件的「按预设压缩…」verb 键；`number` 从 1 起，越界由调用方拒绝。
+    pub(super) fn preset_file_verb_key(number: u32) -> String {
+        format!(r"Software\Classes\*\shell\{}", super::preset_verb(number))
+    }
+
+    /// 文件夹的「按预设压缩…」verb 键。
+    pub(super) fn preset_directory_verb_key(number: u32) -> String {
+        format!(
+            r"Software\Classes\Directory\shell\{}",
+            super::preset_verb(number)
+        )
+    }
+
+    /// 按预设压缩的命令：`"<exe>" --pack-preset <number> "%1"`。
+    ///
+    /// 只传编号，不传方案内容；编号在主程序里再对照本地预设文件校验一次。
+    pub(super) fn preset_command_line(exe: &Path, number: u32) -> Result<String, String> {
+        super::validate_preset_number(number)?;
+        let quoted = quoted_exe(exe)?;
+        Ok(format!("{quoted} {} {number} \"%1\"", super::PRESET_SWITCH))
+    }
+
+    /// 全部预设 verb 键及本安装应写入的命令，编号取满 1..=8。
+    ///
+    /// 用于两处清理：卸载时逐个核对后删除，重新登记菜单时先移除本次不再使用的
+    /// 旧预设项（删掉一条预设后菜单里不能留下指向不存在编号的项）。
+    pub(super) fn preset_verb_keys(exe: &Path) -> Result<Vec<(String, String)>, String> {
+        let mut keys = Vec::with_capacity(2 * super::PRESET_MAX as usize);
+        for number in super::PRESET_MIN..=super::PRESET_MAX {
+            let command = preset_command_line(exe, number)?;
+            keys.push((preset_file_verb_key(number), command.clone()));
+            keys.push((preset_directory_verb_key(number), command));
+        }
+        Ok(keys)
     }
 
     fn push_backslashes(out: &mut String, count: usize) {
@@ -277,37 +466,151 @@ mod plan {
         switch_command_line(exe, EXTRACT_SWITCH)
     }
 
+    /// 「使用 NewZip 解压到此处」的命令：`"<exe>" --extract-here "%1"`。
+    ///
+    /// 目标目录只由 GUI 根据压缩包所在目录预填到解压面板，仍需用户确认后才会开始。
+    pub(super) fn extract_here_command_line(exe: &Path) -> Result<String, String> {
+        switch_command_line(exe, EXTRACT_HERE_SWITCH)
+    }
+
+    /// 「解压到同名文件夹」的命令：`"<exe>" --extract-named "%1"`。
+    ///
+    /// 只登记解压草稿并预填父目录；是否同名、覆盖与删除原包都由用户确认。
+    pub(super) fn extract_named_command_line(exe: &Path) -> Result<String, String> {
+        switch_command_line(exe, EXTRACT_NAMED_SWITCH)
+    }
+
+    /// 「添加到已有 ZIP…」的命令：`"<exe>" --append-zip "%1"`。
+    ///
+    /// 目标 ZIP 由 GUI 里的文件选择器决定，成功加载后才进入追加确认。
+    pub(super) fn append_command_line(exe: &Path) -> Result<String, String> {
+        switch_command_line(exe, APPEND_ZIP_SWITCH)
+    }
+
     /// 图标值：`"<exe>",0`。
     pub(super) fn icon_value(exe: &Path) -> Result<String, String> {
         let quoted = quoted_exe(exe)?;
         Ok(format!("{quoted},0"))
     }
 
+    /// 追加一条右键 verb：菜单文字、可选图标与命令；键名必须由本模块的固定名称生成。
+    fn push_verb(
+        entries: &mut Vec<Entry>,
+        key: &str,
+        label: &str,
+        icon: Option<&str>,
+        command: &str,
+    ) {
+        entries.push(Entry {
+            key: key.to_owned(),
+            name: None,
+            value: Some(label.to_owned()),
+        });
+        if let Some(icon) = icon {
+            entries.push(Entry {
+                key: format!(r"{key}\Icon"),
+                name: None,
+                value: Some(icon.to_owned()),
+            });
+        }
+        entries.push(Entry {
+            key: format!(r"{key}\command"),
+            name: None,
+            value: Some(command.to_owned()),
+        });
+    }
+
+    /// 把用户勾选的扩展名映射成 `EXTENSIONS` 白名单里的规范写法。
+    ///
+    /// 空列表直接拒绝；任何不在白名单里的名字（含不带点的写法、空串）同样拒绝，
+    /// 绝不把用户的任意输入拼进注册表路径。大小写不敏感，输出保序去重。
+    pub(super) fn selected_extensions(extensions: &[&str]) -> Result<Vec<&'static str>, String> {
+        if extensions.is_empty() {
+            return Err("至少选择一个扩展名才能注册".to_owned());
+        }
+        let mut selected: Vec<&'static str> = Vec::new();
+        for requested in extensions {
+            let name = requested.trim();
+            let matched = EXTENSIONS
+                .iter()
+                .copied()
+                .find(|known| known.eq_ignore_ascii_case(name));
+            let Some(found) = matched else {
+                return Err(format!(
+                    "不支持的扩展名「{requested}」，只能注册 NewZip 已支持的压缩包类型"
+                ));
+            };
+            if !selected.contains(&found) {
+                selected.push(found);
+            }
+        }
+        if selected.is_empty() {
+            return Err("至少选择一个扩展名才能注册".to_owned());
+        }
+        Ok(selected)
+    }
+
     /// 安装计划：只写入 HKCU 下 NewZip 独有的键值。
     ///
     /// 计划里不出现扩展名的默认值、`shell` 默认动作或任何 `UserChoice`，
     /// 因此执行后系统默认程序保持不变，只是多了「打开方式」候选和几项右键命令。
-    /// 新增的「使用 NewZip 压缩…」（文件与文件夹）与「使用 NewZip 解压…」（受支持
-    /// 压缩包扩展名）同样只登记命令，不包含删除、覆盖或静默开关。
+    /// 各项右键命令（压缩、解压、解压到此处、解压到同名文件夹、添加到已有 ZIP…）
+    /// 都只登记命令，不包含删除、覆盖或静默开关。
     pub(super) fn install_plan(exe: &Path) -> Result<Vec<Entry>, String> {
+        install_plan_selected(exe, &EXTENSIONS, true, true)
+    }
+
+    /// 按所选扩展名与开关生成安装计划。
+    ///
+    /// * `extensions` 必须已经过 [`selected_extensions`] 的白名单校验；
+    /// * `menu == false` 时不写任何右键菜单（含压缩/追加/解压草稿命令）；
+    /// * `icon == false` 时不写 DefaultIcon 与菜单图标，其余键值照常登记。
+    ///
+    /// 无论开关如何，都不会写扩展名默认值、`shell` 默认动作或 `UserChoice`。
+    pub(super) fn install_plan_selected(
+        exe: &Path,
+        extensions: &[&'static str],
+        menu: bool,
+        icon: bool,
+    ) -> Result<Vec<Entry>, String> {
+        install_plan_with_presets(exe, extensions, menu, icon, &[])
+    }
+
+    /// 安装计划 + 自定义预设菜单。
+    ///
+    /// `presets` 的每项是 `(编号, 菜单文字)`，编号必须已在本模块
+    /// [`super::validate_preset_number`] 的范围内；菜单文字由调用方生成，
+    /// 这里只照原样写 `MUIVerb` 与 `--pack-preset <编号> "%1"`。
+    pub(super) fn install_plan_with_presets(
+        exe: &Path,
+        extensions: &[&'static str],
+        menu: bool,
+        icon: bool,
+        presets: &[(u32, String)],
+    ) -> Result<Vec<Entry>, String> {
         let command = command_line(exe)?;
         let pack = pack_command_line(exe)?;
         let extract = extract_command_line(exe)?;
-        let icon = icon_value(exe)?;
+        let extract_here = extract_here_command_line(exe)?;
+        let extract_named = extract_named_command_line(exe)?;
+        let append = append_command_line(exe)?;
+        let icon = if icon { Some(icon_value(exe)?) } else { None };
         let progid = progid_key();
         let mut entries = Vec::new();
 
-        // 1. 独有 ProgID：显示名、图标、右键动作和打开命令。
+        // 1. 独有 ProgID：显示名、可选图标、右键动作和打开命令。
         entries.push(Entry {
             key: progid.clone(),
             name: None,
             value: Some(PROGID_DESCRIPTION.to_owned()),
         });
-        entries.push(Entry {
-            key: format!(r"{progid}\DefaultIcon"),
-            name: None,
-            value: Some(icon.clone()),
-        });
+        if let Some(icon) = &icon {
+            entries.push(Entry {
+                key: format!(r"{progid}\DefaultIcon"),
+                name: None,
+                value: Some(icon.clone()),
+            });
+        }
         entries.push(Entry {
             key: format!(r"{progid}\shell\open"),
             name: None,
@@ -319,68 +622,78 @@ mod plan {
             value: Some(command.clone()),
         });
 
-        // 2. 每个扩展名：登记「打开方式」候选，并在 SystemFileAssociations 下加右键命令。
-        for ext in EXTENSIONS {
+        // 2. 每个扩展名：登记「打开方式」候选，并在 SystemFileAssociations 下加可选右键命令。
+        for &ext in extensions {
             entries.push(Entry {
                 key: format!(r"Software\Classes\{ext}\OpenWithProgids"),
                 name: Some(PROGID),
                 value: None,
             });
-            let menu = format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{APP_NAME}");
-            entries.push(Entry {
-                key: menu.clone(),
-                name: None,
-                value: Some(OPEN_LABEL.to_owned()),
-            });
-            entries.push(Entry {
-                key: format!(r"{menu}\Icon"),
-                name: None,
-                value: Some(icon.clone()),
-            });
-            entries.push(Entry {
-                key: format!(r"{menu}\command"),
-                name: None,
-                value: Some(command.clone()),
-            });
+            if !menu {
+                continue;
+            }
+            let open_key =
+                format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{APP_NAME}");
+            push_verb(
+                &mut entries,
+                &open_key,
+                OPEN_LABEL,
+                icon.as_deref(),
+                &command,
+            );
         }
 
-        // 3. 文件与文件夹的「使用 NewZip 压缩…」：只登记压缩草稿的入口。
-        for key in [pack_file_verb_key(), pack_directory_verb_key()] {
-            entries.push(Entry {
-                key: key.clone(),
-                name: None,
-                value: Some(PACK_LABEL.to_owned()),
-            });
-            entries.push(Entry {
-                key: format!(r"{key}\Icon"),
-                name: None,
-                value: Some(icon.clone()),
-            });
-            entries.push(Entry {
-                key: format!(r"{key}\command"),
-                name: None,
-                value: Some(pack.clone()),
-            });
-        }
+        // 3. 文件与文件夹的「使用 NewZip 压缩…」与「添加到已有 ZIP…」：都只登记草稿入口。
+        if menu {
+            for key in [pack_file_verb_key(), pack_directory_verb_key()] {
+                push_verb(&mut entries, &key, PACK_LABEL, icon.as_deref(), &pack);
+            }
+            for key in [append_file_verb_key(), append_directory_verb_key()] {
+                push_verb(&mut entries, &key, APPEND_LABEL, icon.as_deref(), &append);
+            }
 
-        // 4. 受支持压缩包扩展名的「使用 NewZip 解压…」：同样只登记解压草稿。
-        for ext in EXTENSIONS {
-            let key = extract_verb_key(ext);
-            entries.push(Entry {
-                key: key.clone(),
-                name: None,
-                value: Some(EXTRACT_LABEL.to_owned()),
-            });
-            entries.push(Entry {
-                key: format!(r"{key}\Icon"),
-                name: None,
-                value: Some(icon.clone()),
-            });
-            entries.push(Entry {
-                key: format!(r"{key}\command"),
-                name: None,
-                value: Some(extract.clone()),
-            });
+            // 4. 所选压缩包扩展名的三种解压命令：都只登记解压草稿，目标由用户确认。
+            for ext in extensions.iter().copied() {
+                push_verb(
+                    &mut entries,
+                    &extract_verb_key(ext),
+                    EXTRACT_LABEL,
+                    icon.as_deref(),
+                    &extract,
+                );
+                push_verb(
+                    &mut entries,
+                    &extract_here_verb_key(ext),
+                    EXTRACT_HERE_LABEL,
+                    icon.as_deref(),
+                    &extract_here,
+                );
+                push_verb(
+                    &mut entries,
+                    &extract_named_verb_key(ext),
+                    EXTRACT_NAMED_LABEL,
+                    icon.as_deref(),
+                    &extract_named,
+                );
+            }
+
+            // 4b. 自定义预设：文件与文件夹各一条，菜单只写编号与路径。
+            //     编号越界或重复直接拒绝，绝不留下指向不存在方案的菜单项。
+            let mut seen: Vec<u32> = Vec::new();
+            for (number, label) in presets {
+                super::validate_preset_number(*number)?;
+                if seen.contains(number) {
+                    return Err(format!("预设编号 {number} 重复"));
+                }
+                seen.push(*number);
+                let command = preset_command_line(exe, *number)?;
+                for key in [
+                    preset_file_verb_key(*number),
+                    preset_directory_verb_key(*number),
+                ] {
+                    push_verb(&mut entries, &key, label, icon.as_deref(), &command);
+                }
+            }
         }
 
         // 5. Capabilities：告诉 Windows 本应用能打开哪些类型。
@@ -394,15 +707,17 @@ mod plan {
             name: Some("ApplicationDescription"),
             value: Some("NewZip 压缩包管理器".to_owned()),
         });
-        entries.push(Entry {
-            key: CAPABILITIES_KEY.to_owned(),
-            name: Some("ApplicationIcon"),
-            value: Some(icon),
-        });
-        for ext in EXTENSIONS {
+        if let Some(icon) = &icon {
+            entries.push(Entry {
+                key: CAPABILITIES_KEY.to_owned(),
+                name: Some("ApplicationIcon"),
+                value: Some(icon.clone()),
+            });
+        }
+        for ext in extensions {
             entries.push(Entry {
                 key: format!(r"{CAPABILITIES_KEY}\FileAssociations"),
-                name: Some(ext),
+                name: Some(*ext),
                 value: Some(PROGID.to_owned()),
             });
         }
@@ -425,6 +740,9 @@ mod plan {
         let command = command_line(exe)?;
         let pack = pack_command_line(exe)?;
         let extract = extract_command_line(exe)?;
+        let extract_here = extract_here_command_line(exe)?;
+        let extract_named = extract_named_command_line(exe)?;
+        let append = append_command_line(exe)?;
         let mut actions = vec![
             Action::DeleteValue {
                 key: REGISTERED_APPLICATIONS_KEY.to_owned(),
@@ -455,11 +773,33 @@ mod plan {
                 key: extract_verb_key(ext),
                 expect_command: Some(extract.clone()),
             });
+            actions.push(Action::DeleteTree {
+                key: extract_here_verb_key(ext),
+                expect_command: Some(extract_here.clone()),
+            });
+            actions.push(Action::DeleteTree {
+                key: extract_named_verb_key(ext),
+                expect_command: Some(extract_named.clone()),
+            });
         }
         for key in [pack_file_verb_key(), pack_directory_verb_key()] {
             actions.push(Action::DeleteTree {
                 key,
                 expect_command: Some(pack.clone()),
+            });
+        }
+        for key in [append_file_verb_key(), append_directory_verb_key()] {
+            actions.push(Action::DeleteTree {
+                key,
+                expect_command: Some(append.clone()),
+            });
+        }
+        // 预设菜单：编号 1..=8 的文件与文件夹两条 verb 全部登记在卸载计划里，
+        // 每条都核对本安装的命令，没装过或属于其他路径的项自然跳过。
+        for (key, expected) in preset_verb_keys(exe)? {
+            actions.push(Action::DeleteTree {
+                key,
+                expect_command: Some(expected),
             });
         }
         Ok(actions)
@@ -538,8 +878,9 @@ mod imp {
     use super::APP_NAME;
     use super::plan::{
         self, Action, CAPABILITIES_KEY, DEFAULT_APPS_URI, REGISTERED_APPLICATIONS_KEY,
-        command_line, encode_hdrop, extract_command_line, install_plan, pack_command_line,
-        uninstall_plan,
+        append_command_line, command_line, encode_hdrop, extract_command_line,
+        extract_here_command_line, extract_named_command_line, install_plan_with_presets,
+        pack_command_line, uninstall_plan,
     };
 
     /// 注册表键句柄（winreg.h 里的 HKEY）。
@@ -837,14 +1178,82 @@ mod imp {
     }
 
     pub(super) fn install() -> Result<(), String> {
+        // 全量登记等价于「全部扩展名 + 菜单 + 图标」；预设菜单由设置中心另行传入，
+        // 这里传空列表，顺带清掉本安装遗留、但已不再使用的预设项。
+        install_selected_with_presets(plan::EXTENSIONS.as_slice(), true, true, &[])
+    }
+
+    /// 按所选扩展名注册：其余已注册扩展名的键值一律不碰，卸载计划保持原样。
+    pub(super) fn install_selected(
+        extensions: &[&str],
+        menu: bool,
+        icon: bool,
+    ) -> Result<(), String> {
+        install_selected_with_presets(extensions, menu, icon, &[])
+    }
+
+    /// 按所选扩展名注册，并登记自定义右键预设菜单。
+    ///
+    /// 预设的每项是 `(编号, 菜单文字)`，编号越界或重复在写注册表之前就拒绝。
+    /// 写入成功后再删除本安装遗留、但本次不再使用的预设 verb（只删 `command`
+    /// 仍指向本 exe 的键），菜单里因此不会留下指向已删除方案的编号。
+    pub(super) fn install_selected_with_presets(
+        extensions: &[&str],
+        menu: bool,
+        icon: bool,
+        presets: &[(u32, String)],
+    ) -> Result<(), String> {
+        // 严格白名单：空列表或任何未知扩展名都在写注册表之前就拒绝。
+        let selected = plan::selected_extensions(extensions)?;
+        // 编号先整体校验一遍，重复与越界都在接触注册表之前拒绝。
+        let mut seen: Vec<u32> = Vec::new();
+        for (number, _) in presets {
+            super::validate_preset_number(*number)?;
+            if seen.contains(number) {
+                return Err(format!("预设编号 {number} 重复"));
+            }
+            seen.push(*number);
+        }
         let exe =
             std::env::current_exe().map_err(|error| format!("无法获取当前程序路径：{error}"))?;
-        // 先做只读检查：发现其他路径的注册就整体放弃，绝不覆盖别人的条目。
-        ensure_no_other_install(&exe)?;
-        for entry in install_plan(&exe)? {
+        // 只读检查：只核对本次要写的那些键，发现其他路径的注册就整体放弃。
+        ensure_no_other_install_for(&exe, &selected, menu, presets)?;
+        let entries = install_plan_with_presets(&exe, &selected, menu, icon, presets)?;
+        for entry in entries {
             match entry.value {
                 Some(value) => set_string(&entry.key, entry.name, &value)?,
                 None => set_value(&entry.key, entry.name, REG_NONE, &[])?,
+            }
+        }
+        // 本次没有登记的预设编号（含收起菜单的情况）都不该继续出现在右键菜单里。
+        let keep: Vec<String> = if menu {
+            presets
+                .iter()
+                .flat_map(|(number, _)| {
+                    [
+                        plan::preset_file_verb_key(*number),
+                        plan::preset_directory_verb_key(*number),
+                    ]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        remove_stale_preset_verbs(&exe, &keep)?;
+        Ok(())
+    }
+
+    /// 删除本安装遗留的预设 verb：只删 `command` 仍与本安装完全一致的那些，
+    /// `keep` 里保留本次仍要登记的键。
+    fn remove_stale_preset_verbs(exe: &Path, keep: &[String]) -> Result<(), String> {
+        for (key, expected) in plan::preset_verb_keys(exe)? {
+            if keep.contains(&key) {
+                continue;
+            }
+            match read_string(&format!(r"{key}\command"), None)? {
+                Some(current) if current.eq_ignore_ascii_case(&expected) => delete_tree(&key)?,
+                // 键不存在或属于其他路径：保持原样，绝不删除别人的项。
+                _ => {}
             }
         }
         Ok(())
@@ -862,11 +1271,19 @@ mod imp {
         Ok(())
     }
 
-    /// 只读检查：已存在指向其他 exe 的 NewZip 注册时返回错误，调用方因此不做任何修改。
-    fn ensure_no_other_install(exe: &Path) -> Result<(), String> {
+    /// 只读检查（按所选扩展名、是否写菜单与本次要登记的预设编号）：只核对本次安装会写的键。
+    fn ensure_no_other_install_for(
+        exe: &Path,
+        extensions: &[&str],
+        menu: bool,
+        presets: &[(u32, String)],
+    ) -> Result<(), String> {
         let open = command_line(exe)?;
         let pack = pack_command_line(exe)?;
         let extract = extract_command_line(exe)?;
+        let extract_here = extract_here_command_line(exe)?;
+        let extract_named = extract_named_command_line(exe)?;
+        let append = append_command_line(exe)?;
 
         require_same_command(
             &format!(r"{}\shell\open\command", plan::progid_key()),
@@ -880,10 +1297,10 @@ mod imp {
                 "RegisteredApplications 中已有其他路径的 NewZip（{existing}），未做任何修改"
             ));
         }
-        for key in [plan::pack_file_verb_key(), plan::pack_directory_verb_key()] {
-            require_same_command(&format!(r"{key}\command"), &pack, "压缩命令")?;
-        }
-        for ext in plan::EXTENSIONS {
+        for ext in extensions {
+            if !menu {
+                continue;
+            }
             require_same_command(
                 &format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{APP_NAME}\command"),
                 &open,
@@ -894,6 +1311,40 @@ mod imp {
                 &extract,
                 "解压命令",
             )?;
+            require_same_command(
+                &format!(r"{}\command", plan::extract_here_verb_key(ext)),
+                &extract_here,
+                "解压到此处命令",
+            )?;
+            require_same_command(
+                &format!(r"{}\command", plan::extract_named_verb_key(ext)),
+                &extract_named,
+                "解压到同名文件夹命令",
+            )?;
+        }
+        if menu {
+            for key in [plan::pack_file_verb_key(), plan::pack_directory_verb_key()] {
+                require_same_command(&format!(r"{key}\command"), &pack, "压缩命令")?;
+            }
+            for key in [
+                plan::append_file_verb_key(),
+                plan::append_directory_verb_key(),
+            ] {
+                require_same_command(&format!(r"{key}\command"), &append, "追加命令")?;
+            }
+            // 本次要登记的预设编号：只核对这几条，其他编号的旧项由登记后的清理负责。
+            for (number, _) in presets {
+                for key in [
+                    plan::preset_file_verb_key(*number),
+                    plan::preset_directory_verb_key(*number),
+                ] {
+                    require_same_command(
+                        &format!(r"{key}\command"),
+                        &plan::preset_command_line(exe, *number)?,
+                        "预设压缩命令",
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -1093,6 +1544,10 @@ mod imp {
 
 /// 只验证纯规划逻辑；这里没有任何 Win32 调用，不会改动注册表、剪贴板或权限。
 #[cfg(all(test, windows))]
+// 测试先用 `Default::default()` 搭出计划结构再逐字段改写，使每个用例只需
+// 体现与默认值的差异；比整份结构体字面量更贴近断言意图，也不受新增字段影响。
+// 抑制仅限测试模块，生产代码保持无 lint 抑制。
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -1100,9 +1555,11 @@ mod tests {
 
     use super::PROGID;
     use super::plan::{
-        self, Action, CAPABILITIES_KEY, REGISTERED_APPLICATIONS_KEY, command_line, encode_hdrop,
-        extract_command_line, icon_value, install_plan, pack_command_line, quote_arg,
-        uninstall_plan,
+        self, Action, CAPABILITIES_KEY, REGISTERED_APPLICATIONS_KEY, append_command_line,
+        command_line, encode_hdrop, extract_command_line, extract_here_command_line,
+        extract_named_command_line, icon_value, install_plan, install_plan_selected,
+        install_plan_with_presets, pack_command_line, preset_command_line, preset_verb_keys,
+        quote_arg, selected_extensions, uninstall_plan,
     };
 
     /// 命令行必须严格加引号，并保留 "%1" 占位符；图标值共用同一个加引号的 exe。
@@ -1147,18 +1604,49 @@ mod tests {
         assert!(install_plan(Path::new(r"newzip-gui.exe")).is_err());
         assert!(pack_command_line(Path::new(r"NewZip\newzip-gui.exe")).is_err());
         assert!(extract_command_line(Path::new(r"newzip-gui.exe")).is_err());
+        assert!(extract_here_command_line(Path::new(r"newzip-gui.exe")).is_err());
+        assert!(extract_named_command_line(Path::new(r"newzip-gui.exe")).is_err());
+        assert!(append_command_line(Path::new(r"newzip-gui.exe")).is_err());
         assert!(uninstall_plan(Path::new(r"newzip-gui.exe")).is_err());
         // 未配对的代理项无法表示为 UTF-8，不能写进注册表命令行。
         let broken = PathBuf::from(OsString::from_wide(&[0xD800, 0x20]));
         assert!(command_line(&broken).is_err());
         assert!(pack_command_line(&broken).is_err());
         assert!(extract_command_line(&broken).is_err());
+        assert!(extract_here_command_line(&broken).is_err());
+        assert!(extract_named_command_line(&broken).is_err());
+        assert!(append_command_line(&broken).is_err());
     }
 
-    /// 压缩 / 解压命令：exe 与 `%1` 都严格加引号，保留空格与中文，
+    /// 四个右键开关都不相同，避免命令与菜单项错配。
+    #[test]
+    fn right_click_switches_are_distinct_and_stable() {
+        use super::{APPEND_ZIP_SWITCH, EXTRACT_HERE_SWITCH, EXTRACT_NAMED_SWITCH};
+        use super::{EXTRACT_SWITCH, PACK_SWITCH};
+
+        let switches = [
+            PACK_SWITCH,
+            EXTRACT_SWITCH,
+            EXTRACT_HERE_SWITCH,
+            EXTRACT_NAMED_SWITCH,
+            APPEND_ZIP_SWITCH,
+        ];
+        for (index, switch) in switches.iter().enumerate() {
+            assert!(switch.starts_with("--"), "{switch}");
+            assert!(switch.is_ascii(), "{switch}");
+            for other in &switches[index + 1..] {
+                assert_ne!(switch, other);
+            }
+        }
+        assert_eq!(EXTRACT_HERE_SWITCH, "--extract-here");
+        assert_eq!(EXTRACT_NAMED_SWITCH, "--extract-named");
+        assert_eq!(APPEND_ZIP_SWITCH, "--append-zip");
+    }
+
+    /// 压缩 / 各解压 / 追加命令：exe 与 `%1` 都严格加引号，保留空格与中文，
     /// 并且只带一个开关，没有任何删除、覆盖或静默开关。
     #[test]
-    fn pack_and_extract_commands_quote_spaces_chinese_and_single_switch() {
+    fn right_click_commands_quote_spaces_chinese_and_single_switch() {
         let exe = Path::new(r"C:\Program Files\NewZip 中文「全文」\newzip-gui.exe");
         let shown = exe.display().to_string();
 
@@ -1170,7 +1658,19 @@ mod tests {
         assert_eq!(extract, format!("\"{shown}\" --extract \"%1\""));
         assert!(extract.ends_with(" --extract \"%1\""));
 
-        for command in [&pack, &extract] {
+        let here = extract_here_command_line(exe).unwrap();
+        assert_eq!(here, format!("\"{shown}\" --extract-here \"%1\""));
+        assert!(here.ends_with(" --extract-here \"%1\""));
+
+        let named = extract_named_command_line(exe).unwrap();
+        assert_eq!(named, format!("\"{shown}\" --extract-named \"%1\""));
+        assert!(named.ends_with(" --extract-named \"%1\""));
+
+        let append = append_command_line(exe).unwrap();
+        assert_eq!(append, format!("\"{shown}\" --append-zip \"%1\""));
+        assert!(append.ends_with(" --append-zip \"%1\""));
+
+        for command in [&pack, &extract, &here, &named, &append] {
             assert_eq!(command.matches("%1").count(), 1, "{command}");
             assert_eq!(command.matches("--").count(), 1, "{command}");
             for forbidden in [
@@ -1259,6 +1759,9 @@ mod tests {
             command_line(&exe).unwrap(),
             pack_command_line(&exe).unwrap(),
             extract_command_line(&exe).unwrap(),
+            extract_here_command_line(&exe).unwrap(),
+            extract_named_command_line(&exe).unwrap(),
+            append_command_line(&exe).unwrap(),
         ];
         let mut registered = false;
 
@@ -1331,52 +1834,97 @@ mod tests {
         }
     }
 
-    /// 新增的两类右键命令：文件与文件夹的「使用 NewZip 压缩…」、已支持压缩包扩展名的
-    /// 「使用 NewZip 解压…」。文案带省略号，命令里只有本 exe 与一个开关参数。
+    /// 检查一个 verb 键的菜单文字、图标与命令都按计划写入。
+    fn assert_verb(entries: &[plan::Entry], key: &str, label: &str, icon: &str, command: &str) {
+        let label_entry = entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap_or_else(|| panic!("{key} 缺少菜单文字"));
+        assert_eq!(label_entry.name, None);
+        assert_eq!(label_entry.value.as_deref(), Some(label), "{key}");
+        let command_entry = entries
+            .iter()
+            .find(|entry| entry.key == format!(r"{key}\command"))
+            .unwrap_or_else(|| panic!("{key} 缺少命令"));
+        assert_eq!(command_entry.value.as_deref(), Some(command), "{key}");
+        let icon_entry = entries
+            .iter()
+            .find(|entry| entry.key == format!(r"{key}\Icon"))
+            .unwrap_or_else(|| panic!("{key} 缺少图标"));
+        assert_eq!(icon_entry.value.as_deref(), Some(icon), "{key}");
+    }
+
+    /// 各类右键命令：文件与文件夹的压缩/追加、压缩包扩展名的三种解压。
+    /// 文案带省略号或明确说明，命令里只有本 exe 与一个开关参数。
     #[test]
-    fn install_plan_registers_pack_and_extract_drafts() {
+    fn install_plan_registers_pack_extract_and_append_drafts() {
         let exe = PathBuf::from(r"C:\Program Files\NewZip 中文目录\newzip-gui.exe");
         let entries = install_plan(&exe).unwrap();
         let pack = pack_command_line(&exe).unwrap();
         let extract = extract_command_line(&exe).unwrap();
+        let here = extract_here_command_line(&exe).unwrap();
+        let named = extract_named_command_line(&exe).unwrap();
+        let append = append_command_line(&exe).unwrap();
         let icon = icon_value(&exe).unwrap();
 
         assert_ne!(plan::PACK_LABEL, plan::OPEN_LABEL);
         assert_ne!(plan::EXTRACT_LABEL, plan::OPEN_LABEL);
+        assert_ne!(plan::APPEND_LABEL, plan::OPEN_LABEL);
+        assert_ne!(plan::EXTRACT_HERE_LABEL, plan::EXTRACT_LABEL);
+        assert_ne!(plan::EXTRACT_NAMED_LABEL, plan::EXTRACT_LABEL);
         assert!(plan::PACK_LABEL.ends_with('…'), "{}", plan::PACK_LABEL);
         assert!(
             plan::EXTRACT_LABEL.ends_with('…'),
             "{}",
             plan::EXTRACT_LABEL
         );
+        assert!(plan::APPEND_LABEL.ends_with('…'), "{}", plan::APPEND_LABEL);
         assert!(plan::PACK_LABEL.contains("压缩"), "{}", plan::PACK_LABEL);
         assert!(
             plan::EXTRACT_LABEL.contains("解压"),
             "{}",
             plan::EXTRACT_LABEL
         );
+        assert!(plan::APPEND_LABEL.contains("ZIP"), "{}", plan::APPEND_LABEL);
+        assert!(
+            plan::EXTRACT_HERE_LABEL.contains("此处"),
+            "{}",
+            plan::EXTRACT_HERE_LABEL
+        );
+        assert!(
+            plan::EXTRACT_NAMED_LABEL.contains("同名"),
+            "{}",
+            plan::EXTRACT_NAMED_LABEL
+        );
+        // 「解压到此处」与「同名文件夹」都不得静默执行，文字里要体现仍需确认的入口名。
+        assert!(
+            plan::EXTRACT_HERE_LABEL.starts_with("使用 NewZip"),
+            "{}",
+            plan::EXTRACT_HERE_LABEL
+        );
 
         for key in [plan::pack_file_verb_key(), plan::pack_directory_verb_key()] {
             assert!(key.starts_with(r"Software\Classes\"), "{key}");
-            let label = entries
-                .iter()
-                .find(|entry| entry.key == key)
-                .unwrap_or_else(|| panic!("{key} 缺少菜单文字"));
-            assert_eq!(label.name, None);
-            assert_eq!(label.value.as_deref(), Some(plan::PACK_LABEL));
-            let command = entries
-                .iter()
-                .find(|entry| entry.key == format!(r"{key}\command"))
-                .unwrap_or_else(|| panic!("{key} 缺少命令"));
-            assert_eq!(command.value.as_deref(), Some(pack.as_str()));
-            let icon_entry = entries
-                .iter()
-                .find(|entry| entry.key == format!(r"{key}\Icon"))
-                .unwrap_or_else(|| panic!("{key} 缺少图标"));
-            assert_eq!(icon_entry.value.as_deref(), Some(icon.as_str()));
+            assert_verb(&entries, &key, plan::PACK_LABEL, &icon, &pack);
         }
         assert!(plan::pack_file_verb_key().contains(r"Classes\*\shell\"));
         assert!(plan::pack_directory_verb_key().contains(r"Classes\Directory\shell\"));
+
+        for key in [
+            plan::append_file_verb_key(),
+            plan::append_directory_verb_key(),
+        ] {
+            assert!(key.starts_with(r"Software\Classes\"), "{key}");
+            assert_verb(&entries, &key, plan::APPEND_LABEL, &icon, &append);
+        }
+        assert_eq!(
+            plan::append_file_verb_key(),
+            r"Software\Classes\*\shell\NewZip.AppendZip"
+        );
+        assert_eq!(
+            plan::append_directory_verb_key(),
+            r"Software\Classes\Directory\shell\NewZip.AppendZip"
+        );
 
         for ext in plan::EXTENSIONS {
             let key = plan::extract_verb_key(ext);
@@ -1385,16 +1933,40 @@ mod tests {
                 format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\NewZip.Extract"),
                 "{ext}"
             );
-            let label = entries
-                .iter()
-                .find(|entry| entry.key == key)
-                .unwrap_or_else(|| panic!("{ext} 缺少解压菜单文字"));
-            assert_eq!(label.value.as_deref(), Some(plan::EXTRACT_LABEL));
-            let command = entries
-                .iter()
-                .find(|entry| entry.key == format!(r"{key}\command"))
-                .unwrap_or_else(|| panic!("{ext} 缺少解压命令"));
-            assert_eq!(command.value.as_deref(), Some(extract.as_str()));
+            assert_verb(&entries, &key, plan::EXTRACT_LABEL, &icon, &extract);
+
+            let here_key = plan::extract_here_verb_key(ext);
+            assert_eq!(
+                here_key,
+                format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\NewZip.ExtractHere"),
+                "{ext}"
+            );
+            assert_verb(&entries, &here_key, plan::EXTRACT_HERE_LABEL, &icon, &here);
+
+            let named_key = plan::extract_named_verb_key(ext);
+            assert_eq!(
+                named_key,
+                format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\NewZip.ExtractNamed"),
+                "{ext}"
+            );
+            assert_verb(
+                &entries,
+                &named_key,
+                plan::EXTRACT_NAMED_LABEL,
+                &icon,
+                &named,
+            );
+        }
+
+        // 解压相关菜单只出现在受支持压缩包扩展名下，普通文件不会多出解压项。
+        for key in [plan::append_file_verb_key(), plan::pack_file_verb_key()] {
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.key == format!(r"{key}\command")
+                        && entry.value.as_deref() == Some(extract.as_str())),
+                "{key} 不能登记解压命令"
+            );
         }
     }
 
@@ -1406,6 +1978,9 @@ mod tests {
         let command = command_line(&exe).unwrap();
         let pack = pack_command_line(&exe).unwrap();
         let extract = extract_command_line(&exe).unwrap();
+        let here = extract_here_command_line(&exe).unwrap();
+        let named = extract_named_command_line(&exe).unwrap();
+        let append = append_command_line(&exe).unwrap();
 
         for action in &actions {
             match action {
@@ -1418,7 +1993,11 @@ mod tests {
                         || key == r"Software\Classes\NewZip.NewZip"
                         || key.starts_with(r"Software\Classes\SystemFileAssociations\")
                         || key == r"Software\Classes\*\shell\NewZip.Pack"
-                        || key == r"Software\Classes\Directory\shell\NewZip.Pack";
+                        || key == r"Software\Classes\Directory\shell\NewZip.Pack"
+                        || key == r"Software\Classes\*\shell\NewZip.AppendZip"
+                        || key == r"Software\Classes\Directory\shell\NewZip.AppendZip"
+                        || key.starts_with(r"Software\Classes\*\shell\NewZip.PackPreset")
+                        || key.starts_with(r"Software\Classes\Directory\shell\NewZip.PackPreset");
                     assert!(own_tree, "{key}");
                     assert!(!key.ends_with(r"\OpenWithProgids"), "不删除共享键：{key}");
                     if key == r"Software\NewZip" {
@@ -1429,7 +2008,26 @@ mod tests {
                     // 其余键都必须附带本安装的命令，执行时逐个核对后才删除。
                     let expected = expect_command.as_deref().unwrap_or_default();
                     assert!(!expected.is_empty(), "{key} 必须核对命令");
-                    if key.contains(plan::PACK_VERB) {
+                    if key.contains(plan::APPEND_VERB) {
+                        assert_eq!(expected, append.as_str(), "{key}");
+                    } else if key.contains("NewZip.PackPreset") {
+                        // 预设 verb 必须核对带编号的 `--pack-preset N` 命令，
+                        // 编号要能从键名里取回来，命令必须与编号严格对应。
+                        let number = key
+                            .rsplit("NewZip.PackPreset")
+                            .next()
+                            .and_then(|tail| tail.parse::<u32>().ok())
+                            .unwrap_or_else(|| panic!("{key} 缺少预设编号"));
+                        assert_eq!(
+                            expected,
+                            preset_command_line(&exe, number).unwrap(),
+                            "{key}"
+                        );
+                    } else if key.contains(plan::EXTRACT_HERE_VERB) {
+                        assert_eq!(expected, here.as_str(), "{key}");
+                    } else if key.contains(plan::EXTRACT_NAMED_VERB) {
+                        assert_eq!(expected, named.as_str(), "{key}");
+                    } else if key.contains(plan::PACK_VERB) {
                         assert_eq!(expected, pack.as_str(), "{key}");
                     } else if key.contains(plan::EXTRACT_VERB) {
                         assert_eq!(expected, extract.as_str(), "{key}");
@@ -1462,22 +2060,21 @@ mod tests {
                 )),
                 "{ext} 未清理 OpenWithProgids 值"
             );
-            assert!(
-                actions.iter().any(|action| matches!(
-                    action,
-                    Action::DeleteTree { key, .. }
-                        if key == &format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\NewZip")
-                )),
-                "{ext} 未清理右键命令"
-            );
-            assert!(
-                actions.iter().any(|action| matches!(
-                    action,
-                    Action::DeleteTree { key, .. }
-                        if key == &format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\NewZip.Extract")
-                )),
-                "{ext} 未清理解压命令"
-            );
+            for verb in [
+                "NewZip",
+                "NewZip.Extract",
+                "NewZip.ExtractHere",
+                "NewZip.ExtractNamed",
+            ] {
+                assert!(
+                    actions.iter().any(|action| matches!(
+                        action,
+                        Action::DeleteTree { key, .. }
+                            if key == &format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{verb}")
+                    )),
+                    "{ext} 未清理 {verb} 命令"
+                );
+            }
         }
 
         for key in [plan::pack_file_verb_key(), plan::pack_directory_verb_key()] {
@@ -1489,5 +2086,321 @@ mod tests {
                 "{key} 未清理压缩命令"
             );
         }
+        for key in [
+            plan::append_file_verb_key(),
+            plan::append_directory_verb_key(),
+        ] {
+            assert!(
+                actions.iter().any(|action| matches!(
+                    action,
+                    Action::DeleteTree { key: planned, .. } if *planned == key
+                )),
+                "{key} 未清理追加命令"
+            );
+        }
+        // 预设 verb 编号 1..=8 的文件与文件夹两条都必须出现在卸载计划里。
+        for (number, key) in (super::PRESET_MIN..=super::PRESET_MAX).flat_map(|number| {
+            [
+                (number, plan::preset_file_verb_key(number)),
+                (number, plan::preset_directory_verb_key(number)),
+            ]
+        }) {
+            assert!(
+                actions.iter().any(|action| matches!(
+                    action,
+                    Action::DeleteTree { key: planned, expect_command: Some(command) }
+                        if *planned == key
+                            && command == &plan::preset_command_line(&exe, number).unwrap()
+                )),
+                "{key} 未清理预设命令"
+            );
+        }
+    }
+
+    /// 只注册选中扩展名：白名单之外一律拒绝，空列表拒绝，输出保序去重。
+    #[test]
+    fn selected_extensions_strict_whitelist() {
+        assert!(selected_extensions(&[]).is_err());
+        assert!(selected_extensions(&[""]).is_err());
+        assert!(selected_extensions(&["zip"]).is_err());
+        assert!(selected_extensions(&[".rar5"]).is_err());
+        assert!(selected_extensions(&[".exe"]).is_err());
+        assert!(selected_extensions(&[r".zip\shell"]).is_err());
+        assert!(selected_extensions(&[".zip", ".exe"]).is_err());
+
+        assert_eq!(selected_extensions(&[".zip"]).unwrap(), vec![".zip"]);
+        // 大小写不敏感，并归一到白名单里的规范写法。
+        assert_eq!(
+            selected_extensions(&[".ZIP", " .7z "]).unwrap(),
+            vec![".zip", ".7z"]
+        );
+        // 重复项去重且保持顺序。
+        assert_eq!(
+            selected_extensions(&[".xz", ".zip", ".XZ"]).unwrap(),
+            vec![".xz", ".zip"]
+        );
+    }
+
+    /// 只选部分扩展名时，计划里只出现这些扩展名的键。
+    #[test]
+    fn install_plan_selected_limits_extensions() {
+        let exe = PathBuf::from(r"C:\Program Files\NewZip 中文目录\newzip-gui.exe");
+        let entries = install_plan_selected(&exe, &[".zip", ".xz"], true, true).unwrap();
+        let icon = icon_value(&exe).unwrap();
+
+        for chosen in [".zip", ".xz"] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.key == format!(r"Software\Classes\{chosen}\OpenWithProgids")),
+                "{chosen} 缺少 OpenWithProgids"
+            );
+            assert_verb(
+                &entries,
+                &plan::extract_verb_key(chosen),
+                plan::EXTRACT_LABEL,
+                &icon,
+                &extract_command_line(&exe).unwrap(),
+            );
+        }
+        for skipped in [".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2"] {
+            let classes_prefix = format!(r"Software\Classes\{skipped}\");
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.key.starts_with(classes_prefix.as_str())),
+                "{skipped} 不该被注册"
+            );
+            let association = format!(r"Associations\{skipped}\");
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.key.contains(association.as_str())),
+                "{skipped} 不该有右键命令"
+            );
+            assert!(
+                !entries.iter().any(|entry| entry.name == Some(skipped)
+                    && entry.key.ends_with(r"\FileAssociations")),
+                "{skipped} 不该写进 Capabilities"
+            );
+        }
+        // 独有 ProgID 与 RegisteredApplications 始终登记，仍是候选而非默认程序。
+        assert!(entries.iter().any(|entry| entry.key == plan::progid_key()));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.key == REGISTERED_APPLICATIONS_KEY
+                    && entry.name == Some("NewZip")
+                    && entry.value.as_deref() == Some(CAPABILITIES_KEY))
+        );
+        assert!(!entries.iter().any(|entry| entry.key.contains("UserChoice")));
+    }
+
+    /// menu=false 不写任何右键命令；icon=false 不写 DefaultIcon 与菜单图标。
+    #[test]
+    fn install_plan_selected_respects_menu_and_icon_switches() {
+        let exe = PathBuf::from(r"C:\Program Files\NewZip 中文目录\newzip-gui.exe");
+        let no_menu = install_plan_selected(&exe, &[".zip"], false, false).unwrap();
+
+        // 没有任何 shell verb（含压缩、追加、三种解压），也没有图标值。
+        assert!(
+            !no_menu
+                .iter()
+                .any(|entry| entry.key.contains(r"\shell\NewZip")),
+            "menu=false 不能写右键命令"
+        );
+        for key in [plan::pack_file_verb_key(), plan::pack_directory_verb_key()] {
+            assert!(!no_menu.iter().any(|entry| entry.key == key), "{key}");
+        }
+        assert!(
+            !no_menu
+                .iter()
+                .any(|entry| entry.key.contains("DefaultIcon") || entry.key.ends_with(r"\Icon")),
+            "icon=false 不能写图标"
+        );
+        assert!(
+            !no_menu
+                .iter()
+                .any(|entry| entry.name == Some("ApplicationIcon")),
+            "icon=false 不能写 ApplicationIcon"
+        );
+        // 「打开方式」候选与打开命令仍然保留：关联本身要可用。
+        assert!(no_menu.iter().any(
+            |entry| entry.key == r"Software\Classes\.zip\OpenWithProgids"
+                && entry.name == Some(PROGID)
+                && entry.value.is_none()
+        ));
+        assert!(no_menu.iter().any(|entry| entry.key
+            == format!(r"{}\shell\open\command", plan::progid_key())
+            && entry.value.as_deref() == Some(command_line(&exe).unwrap().as_str())));
+
+        // menu=true / icon=false：有命令但没有图标。
+        let menu_only = install_plan_selected(&exe, &[".zip"], true, false).unwrap();
+        assert!(
+            menu_only
+                .iter()
+                .any(|entry| entry.key == format!(r"{}\command", plan::pack_file_verb_key())),
+            "menu=true 必须有压缩命令"
+        );
+        assert!(
+            !menu_only
+                .iter()
+                .any(|entry| entry.key.ends_with(r"\Icon") || entry.key.contains("DefaultIcon")),
+            "icon=false 不能写图标"
+        );
+
+        // icon=true 时每个 verb 都带图标，且图标指向本 exe。
+        let full = install_plan_selected(&exe, &[".zip"], true, true).unwrap();
+        let icon = icon_value(&exe).unwrap();
+        assert!(full.iter().any(|entry| entry.key
+            == format!(r"{}\DefaultIcon", plan::progid_key())
+            && entry.value.as_deref() == Some(icon.as_str())));
+        assert!(full.iter().any(|entry| entry.key
+            == format!(r"{}\Icon", plan::pack_file_verb_key())
+            && entry.value.as_deref() == Some(icon.as_str())));
+    }
+
+    /// 选中安装与全量安装的键值仍然只落在本应用自己的 HKCU 键上。
+    #[test]
+    fn install_plan_selected_stays_within_own_keys() {
+        let exe = PathBuf::from(r"C:\Program Files\NewZip 中文目录\newzip-gui.exe");
+        let commands = [
+            command_line(&exe).unwrap(),
+            pack_command_line(&exe).unwrap(),
+            extract_command_line(&exe).unwrap(),
+            extract_here_command_line(&exe).unwrap(),
+            extract_named_command_line(&exe).unwrap(),
+            append_command_line(&exe).unwrap(),
+        ];
+        for entry in install_plan_selected(&exe, &[".7z"], true, true).unwrap() {
+            let key = entry.key.as_str();
+            assert!(key.starts_with(r"Software\"), "{key}");
+            assert!(!key.contains("UserChoice"), "{key}");
+            for shared in [
+                r"Software\Classes\*",
+                r"Software\Classes\*\shell",
+                r"Software\Classes\Directory",
+                r"Software\Classes\Directory\shell",
+                r"Software\Classes\.7z",
+                r"Software\Classes\.7z\shell",
+            ] {
+                assert_ne!(key, shared, "不能改写共享默认动作");
+            }
+            if key.ends_with(r"\command") {
+                let value = entry.value.as_deref().unwrap_or_default();
+                assert!(
+                    commands.iter().any(|known| known == value),
+                    "{key}: {value}"
+                );
+                assert!(value.ends_with("\"%1\""), "{key}: {value}");
+            }
+        }
+    }
+
+    /// 预设命令只带编号与 `%1`，编号越界或不是数字都无法构造出命令。
+    #[test]
+    fn preset_command_lines_carry_only_the_number() {
+        let exe = Path::new(r"C:\Program Files\NewZip 中文「全文」\newzip-gui.exe");
+        let shown = exe.display().to_string();
+        for number in super::PRESET_MIN..=super::PRESET_MAX {
+            let command = preset_command_line(exe, number).unwrap();
+            assert_eq!(
+                command,
+                format!("\"{shown}\" {} {number} \"%1\"", super::PRESET_SWITCH),
+                "{number}"
+            );
+            assert_eq!(command.matches("%1").count(), 1, "{command}");
+            assert_eq!(command.matches("--").count(), 1, "{command}");
+            // 菜单只传编号：命令文本里不能出现方案名、等级、分卷或密码之类的内容。
+            for forbidden in ["name", "level", "split", "pass", "cmd", "powershell"] {
+                assert!(
+                    !command.to_ascii_lowercase().contains(forbidden),
+                    "{command} 不能包含 {forbidden}"
+                );
+            }
+        }
+        assert!(preset_command_line(exe, 0).is_err());
+        assert!(preset_command_line(exe, super::PRESET_MAX + 1).is_err());
+        // 两条 verb 集合覆盖 1..=8 的文件与文件夹键，命令与编号一一对应。
+        let keys = preset_verb_keys(exe).unwrap();
+        assert_eq!(keys.len(), 2 * super::PRESET_MAX as usize);
+        for (index, (key, command)) in keys.iter().enumerate() {
+            // 每两个键（文件、文件夹）共用一个编号，从 1 起顺序递增。
+            let number = super::PRESET_MIN + (index / 2) as u32;
+            assert_eq!(command, &preset_command_line(exe, number).unwrap(), "{key}");
+        }
+    }
+
+    /// 预设菜单只出现在选中的编号上，菜单文字去掉控制字符并截断。
+    #[test]
+    fn install_plan_with_presets_registers_only_listed_numbers() {
+        let exe = PathBuf::from(r"C:\Program Files\NewZip 中文目录\newzip-gui.exe");
+        let icon = icon_value(&exe).unwrap();
+        let presets = vec![
+            (1u32, "发邮件用 ZIP".to_owned()),
+            (3u32, "归档\n7Z".to_owned()),
+        ];
+        let entries = install_plan_with_presets(&exe, &[".zip"], true, true, &presets).unwrap();
+
+        for (number, label) in &presets {
+            let command = preset_command_line(&exe, *number).unwrap();
+            for key in [
+                plan::preset_file_verb_key(*number),
+                plan::preset_directory_verb_key(*number),
+            ] {
+                assert_verb(&entries, &key, label, &icon, &command);
+            }
+        }
+        for skipped in [2u32, 4] {
+            for key in [
+                plan::preset_file_verb_key(skipped),
+                plan::preset_directory_verb_key(skipped),
+            ] {
+                assert!(
+                    !entries.iter().any(|entry| entry.key.starts_with(&key)),
+                    "{key} 不该被登记"
+                );
+            }
+        }
+    }
+
+    /// 越界、重复与空编号在计划阶段就拒绝，绝不写出指向不存在方案的菜单项。
+    #[test]
+    fn install_plan_with_presets_rejects_bad_numbers() {
+        let exe = PathBuf::from(r"C:\Program Files\NewZip 中文目录\newzip-gui.exe");
+        assert!(
+            install_plan_with_presets(&exe, &[".zip"], true, true, &[(0, "零".to_owned())])
+                .is_err()
+        );
+        assert!(
+            install_plan_with_presets(
+                &exe,
+                &[".zip"],
+                true,
+                true,
+                &[(super::PRESET_MAX + 1, "越界".to_owned())]
+            )
+            .is_err()
+        );
+        assert!(
+            install_plan_with_presets(
+                &exe,
+                &[".zip"],
+                true,
+                true,
+                &[(2, "甲".to_owned()), (2, "乙".to_owned())]
+            )
+            .is_err()
+        );
+        // 不写菜单时预设命令一条都不出现，避免在用户明确关掉菜单后仍留下入口。
+        let entries =
+            install_plan_with_presets(&exe, &[".zip"], false, true, &[(1, "甲".to_owned())])
+                .unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.key.contains("NewZip.PackPreset")),
+            "菜单关闭时不应登记预设命令"
+        );
     }
 }

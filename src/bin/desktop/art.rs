@@ -1,5 +1,4 @@
-//! Custom vector artwork for the desktop shell: hero illustration and logo.
-//! Every shape is painted directly with the egui painter, so there are no image assets.
+//! Desktop illustrations and the shared NewZip icon.
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke};
 
@@ -25,14 +24,6 @@ fn dark(c: Color32, f: f32) -> Color32 {
 
 fn fade(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
-}
-
-fn tpoly(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], fill: Color32) {
-    let v: Vec<Pos2> = pts
-        .iter()
-        .map(|(x, y)| egui::pos2(c.x + x, c.y + y))
-        .collect();
-    p.add(egui::Shape::convex_polygon(v, fill, Stroke::NONE));
 }
 
 fn trect(p: &egui::Painter, c: Pos2, (x0, y0, x1, y1): (f32, f32, f32, f32), r: u8, fill: Color32) {
@@ -473,66 +464,56 @@ pub(crate) fn hero(p: &egui::Painter, c: Pos2, t: f32) {
     zipper(p, top_c);
 }
 
-pub(crate) fn logo(p: &egui::Painter, c: Pos2) {
-    let back = dark(TEAL, 0.72);
-    let zed = |p: &egui::Painter, dx: f32, dy: f32, top: Color32, mid: Color32, bot: Color32| {
-        tpoly(
-            p,
-            c,
-            &[
-                (-12.0 + dx, -13.0 + dy),
-                (12.0 + dx, -13.0 + dy),
-                (8.5 + dx, -4.5 + dy),
-                (-12.0 + dx, -4.5 + dy),
-            ],
-            top,
-        );
-        tpoly(
-            p,
-            c,
-            &[
-                (9.0 + dx, -7.0 + dy),
-                (13.0 + dx, -3.0 + dy),
-                (-5.0 + dx, 11.0 + dy),
-                (-9.0 + dx, 7.0 + dy),
-            ],
-            mid,
-        );
-        tpoly(
-            p,
-            c,
-            &[
-                (-12.0 + dx, 5.0 + dy),
-                (10.0 + dx, 5.0 + dy),
-                (13.0 + dx, 12.0 + dy),
-                (-9.0 + dx, 12.0 + dy),
-            ],
-            bot,
-        );
-    };
-    zed(p, 2.4, 2.3, back, back, back);
-    zed(p, 0.0, 0.0, BLUE, light(BLUE, 0.18), TEAL);
+pub(crate) fn app_icon() -> &'static image::RgbaImage {
+    static ICON: std::sync::OnceLock<image::RgbaImage> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        image::load_from_memory_with_format(
+            include_bytes!("../../../assets/NewZip.ico"),
+            image::ImageFormat::Ico,
+        )
+        .expect("invalid embedded NewZip icon")
+        .into_rgba8()
+    })
+}
 
-    tpoly(
-        p,
-        c,
-        &[(8.0, -13.0), (12.0, -13.0), (8.5, -4.5), (6.8, -4.5)],
-        dark(BLUE, 0.78),
+pub(crate) fn window_icon() -> egui::IconData {
+    let icon = app_icon();
+    egui::IconData {
+        rgba: icon.as_raw().clone(),
+        width: icon.width(),
+        height: icon.height(),
+    }
+}
+
+pub(crate) fn logo(p: &egui::Painter, c: Pos2) {
+    let texture = p
+        .ctx()
+        .data_mut(|data| data.get_temp::<egui::TextureHandle>(egui::Id::new("newzip-logo")));
+    let texture = texture.unwrap_or_else(|| {
+        let icon = app_icon();
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width() as usize, icon.height() as usize],
+            icon.as_raw(),
+        );
+        let handle = p
+            .ctx()
+            .load_texture("newzip-logo", image, egui::TextureOptions::LINEAR);
+        p.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new("newzip-logo"), handle.clone()));
+        handle
+    });
+    p.image(
+        texture.id(),
+        Rect::from_center_size(c, egui::Vec2::splat(36.0)),
+        Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        WHITE,
     );
-    tpoly(
-        p,
-        c,
-        &[(13.0, -3.0), (-5.0, 11.0), (-6.8, 9.4), (11.0, -4.6)],
-        fade(dark(BLUE, 0.72), 150),
-    );
-    tpoly(
-        p,
-        c,
-        &[(-12.0, 5.0), (-4.5, 5.0), (-7.5, 12.0), (-9.0, 12.0)],
-        fade(dark(TEAL, 0.80), 140),
-    );
-    tline(p, c, (-11.2, -11.6), (10.4, -11.6), 1.2, fade(WHITE, 95));
-    tline(p, c, (-11.4, 6.4), (8.4, 6.4), 1.0, fade(WHITE, 80));
-    tline(p, c, (10.0, -6.0), (-6.6, 9.4), 1.0, fade(WHITE, 55));
-    tcircle(p, c, -10.6, -10.6, 1.1, fade(WHITE, 150));
+}
+
+#[test]
+fn window_uses_full_size_newzip_icon() {
+    let icon = window_icon();
+    assert_eq!((icon.width, icon.height), (256, 256));
+    assert_eq!(icon.rgba[3], 0);
+    assert!(icon.rgba[(128 * 256 + 128) * 4 + 3] > 240);
 }

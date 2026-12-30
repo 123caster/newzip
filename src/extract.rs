@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use tempfile::{Builder, TempDir};
 use zip::ZipArchive;
 
@@ -27,6 +29,8 @@ const MAX_ENTRIES: usize = 1_000_000;
 const MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024 * 1024;
 /// Upper bound for the requested parallelism.
 const MAX_JOBS: usize = 32;
+/// Fixed worker count of a selected (partial) extraction.
+const SELECTED_JOBS: usize = 4;
 /// Buffer size used while streaming entry data.
 const READ_BUF: usize = 64 * 1024;
 /// Read-ahead buffer wrapped around the archive file handle (128 KiB), which
@@ -35,6 +39,10 @@ const ARCHIVE_BUF: usize = 128 * 1024;
 /// Upper bound for the memory a single [`read_zip`] call allocates up front;
 /// the vector still grows only as fast as verified data arrives.
 const READ_PREALLOC: usize = 8 * 1024 * 1024;
+
+/// Never-set cancellation token for callers that cannot abort mid-run: the
+/// uncancelled public APIs and the fixed selection extraction.
+pub(crate) static NO_CANCEL: AtomicBool = AtomicBool::new(false);
 
 /// One validated file entry of the archive.
 struct PlannedFile {
@@ -130,6 +138,14 @@ fn preflight<R: Read + Seek>(
                 "entry {name:?} in {} is a symbolic link, which is not supported",
                 archive.display()
             );
+        }
+        // 缺少解码器的方法在任何写入之前拒绝，并按编号与名称说明具体方法，
+        // 而不是等读数据时才报一句 "compression method not supported"。
+        let method = entry.compression();
+        if !crate::zipx::is_decodable(method) {
+            return Err(crate::zipx::unsupported_method_error(
+                archive, &name, method,
+            ));
         }
         if entry.is_dir() {
             // Standard tar archives start with a "./" marker that names the
@@ -278,6 +294,13 @@ fn check_entry(
             archive.display()
         );
     }
+    // 单条读取同样在解密之前给出具体方法名，错误文本里不会只有编号。
+    let method = entry.compression();
+    if !crate::zipx::is_decodable(method) {
+        return Err(crate::zipx::unsupported_method_error(
+            archive, &name, method,
+        ));
+    }
     if entry.is_dir() {
         bail!(
             "entry {name:?} in {} is a directory, not a file",
@@ -401,6 +424,52 @@ fn resolve_dest(dest: &Path) -> Result<PathBuf> {
     Ok(parent.join(file_name))
 }
 
+/// Moves the finished staging directory to `dest`.
+///
+/// On Windows a rename can fail with a transient access or sharing violation
+/// while a scanner or indexer still holds a handle inside the freshly written
+/// tree, so only those codes are retried, for at most 310 ms in total. A
+/// destination that already exists (links included) or whose state cannot be
+/// verified is never renamed over, and every other error is returned as is.
+/// Other platforms keep the plain rename.
+fn rename_stage(staged: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(staged, dest)
+    }
+    #[cfg(windows)]
+    {
+        const DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 160];
+        let mut delays = DELAYS_MS.iter();
+        loop {
+            match dest.symlink_metadata() {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("destination {} already exists", dest.display()),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            match fs::rename(staged, dest) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+                        return Err(error);
+                    }
+                    match delays.next() {
+                        Some(delay) => {
+                            std::thread::sleep(std::time::Duration::from_millis(*delay));
+                        }
+                        None => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Refuses to continue when `path` already exists, dangling symlinks included.
 fn ensure_absent(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
@@ -412,32 +481,199 @@ fn ensure_absent(path: &Path) -> Result<()> {
     }
 }
 
-/// Unpacks one chunk of planned files through a dedicated archive handle, so
+/// Timing and volume of one worker group, all durations in microseconds.
+///
+/// `open_us` covers opening the archive handle plus opening every entry and its
+/// destination file; `stream_verify_us` covers the overlapping decode, write and
+/// checksum verification of the entry data; `total_us` is the wall time of the
+/// whole group, so it also includes buffer allocation and scheduling overhead.
+struct GroupStats {
+    files: usize,
+    bytes: u64,
+    open_us: u64,
+    stream_verify_us: u64,
+    total_us: u64,
+}
+
+/// Unpacks one group of planned files through a dedicated archive handle, so
 /// the archive file is opened once per worker instead of once per entry.
 ///
 /// Every destination directory already exists: [`preflight`] lists all
-/// explicit and implicit directories and [`extract_zip`] creates them once
+/// explicit and implicit directories and the callers create them once
 /// before the workers start, so no per-file `create_dir_all` is needed here.
-fn extract_chunk(
+///
+/// `progress` counts bytes as they land and files as they finish; it is shared
+/// by every worker, so the counters inside it are atomic.
+fn run_group(
     archive: &Path,
     root: &Path,
     password: Option<&str>,
-    chunk: &[PlannedFile],
-) -> Result<()> {
+    group: &[&PlannedFile],
+    progress: Option<&super::ProgressSink<'_>>,
+    cancel: &AtomicBool,
+) -> Result<GroupStats> {
+    let started = Instant::now();
+    let mut open_us = 0_u64;
+    let mut stream_verify_us = 0_u64;
+    let mut bytes = 0_u64;
+
+    let open_started = Instant::now();
     let mut zip = open_archive(archive)?;
+    open_us += open_started.elapsed().as_micros() as u64;
+
     let mut buf = vec![0_u8; READ_BUF];
-    for file in chunk {
+    for file in group {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("extraction cancelled");
+        }
         let dest = root.join(&file.path);
+        let open_started = Instant::now();
         let mut entry = open_entry(&mut zip, file.index, password, &file.path, file.encrypted)?;
         let mut out =
             File::create_new(&dest).with_context(|| format!("creating {}", dest.display()))?;
-        stream_and_verify(&mut entry, file.size, &mut buf, |data| out.write_all(data))
-            .with_context(|| entry_context(&file.path, file.encrypted))?;
+        open_us += open_started.elapsed().as_micros() as u64;
+
+        let stream_started = Instant::now();
+        stream_and_verify(&mut entry, file.size, &mut buf, |data| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "extraction cancelled",
+                ));
+            }
+            out.write_all(data)?;
+            bytes += data.len() as u64;
+            if let Some(progress) = progress {
+                progress.add_bytes(data.len() as u64);
+            }
+            Ok(())
+        })
+        .with_context(|| entry_context(&file.path, file.encrypted))?;
+        stream_verify_us += stream_started.elapsed().as_micros() as u64;
+
+        if let Some(progress) = progress {
+            progress.file_done();
+        }
     }
-    Ok(())
+
+    Ok(GroupStats {
+        files: group.len(),
+        bytes,
+        open_us,
+        stream_verify_us,
+        total_us: started.elapsed().as_micros() as u64,
+    })
 }
 
-/// Extracts `archive` into a fresh directory at `dest`.
+/// Runs every group on the rayon pool, one archive handle per group, and
+/// returns the per-group statistics in group order.
+///
+/// The first failing group aborts the remaining work and the error is returned
+/// unchanged, so the caller's staging directory cleanup stays in charge.
+fn run_groups(
+    archive: &Path,
+    root: &Path,
+    password: Option<&str>,
+    groups: Vec<Vec<&PlannedFile>>,
+    progress: Option<&super::ProgressSink<'_>>,
+    cancel: &AtomicBool,
+) -> Result<Vec<GroupStats>> {
+    groups
+        .par_iter()
+        .map(|group| run_group(archive, root, password, group, progress, cancel))
+        .collect()
+}
+
+/// Splits `files` into the original contiguous chunks: at most `workers` groups
+/// of `div_ceil` files each, in central-directory order.
+fn contiguous_groups<'a>(files: &[&'a PlannedFile], workers: usize) -> Vec<Vec<&'a PlannedFile>> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let workers = workers.min(files.len()).max(1);
+    let chunk_size = files.len().div_ceil(workers);
+    files
+        .chunks(chunk_size)
+        .map(<[&PlannedFile]>::to_vec)
+        .collect()
+}
+
+/// Turns scheduler index groups into file groups, dropping empty groups and
+/// refusing an index the scheduler did not derive from `files`.
+fn scheduled_groups<'a>(
+    files: &[&'a PlannedFile],
+    sizes: &[u64],
+    jobs: usize,
+    balanced: bool,
+) -> Result<Vec<Vec<&'a PlannedFile>>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let jobs = jobs.clamp(1, files.len());
+    crate::schedule::groups(sizes, jobs, balanced)
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|index| {
+                    files
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| anyhow!("调度器返回了超出文件列表的下标 {index}，拒绝解压"))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Wall-clock breakdown of one extraction, all durations in microseconds.
+struct Profile {
+    preflight_us: u64,
+    dirs_us: u64,
+    work_us: u64,
+    publish_us: u64,
+    total_us: u64,
+    jobs: usize,
+    tasks: usize,
+    groups: Vec<GroupStats>,
+}
+
+impl Profile {
+    /// Renders the profile as one line of JSON holding numbers only, so it can
+    /// be logged without ever carrying a path, an entry name or a password.
+    fn to_json(&self) -> String {
+        let groups = self
+            .groups
+            .iter()
+            .map(|group| {
+                format!(
+                    "{{\"files\":{},\"bytes\":{},\"open_us\":{},\"stream_verify_us\":{},\"total_us\":{}}}",
+                    group.files,
+                    group.bytes,
+                    group.open_us,
+                    group.stream_verify_us,
+                    group.total_us
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"preflight_us\":{},\"dirs_us\":{},\"work_us\":{},\"publish_us\":{},\"total_us\":{},\"jobs\":{},\"tasks\":{},\"groups\":[{}]}}",
+            self.preflight_us,
+            self.dirs_us,
+            self.work_us,
+            self.publish_us,
+            self.total_us,
+            self.jobs,
+            self.tasks,
+            groups
+        )
+    }
+}
+
+/// Extracts `archive` into a fresh directory at `dest`, decrypting entries
+/// with `password` when one is supplied.
 ///
 /// The whole archive is validated before anything is written. Extraction then
 /// proceeds inside a staging directory next to `dest`, which is renamed into
@@ -445,21 +681,68 @@ fn extract_chunk(
 /// failure never leaves a partial destination behind. `jobs` must lie in
 /// `1..=32` and controls how many parallel workers unpack disjoint chunks of
 /// the file list.
-pub fn extract(archive: &Path, dest: &Path, jobs: usize) -> Result<()> {
-    extract_zip(archive, dest, jobs, None)
-}
-
-/// Extracts `archive` into a fresh directory at `dest`, decrypting entries
-/// with `password` when one is supplied.
 ///
 /// Encrypted entries are rejected outright when `password` is `None`; a wrong
 /// password fails with an error naming the password. Limits are 1,000,000
 /// entries and 512 GiB uncompressed in total, and every file is written
 /// atomically through a staging directory after a full path preflight.
 pub fn extract_zip(archive: &Path, dest: &Path, jobs: usize, password: Option<&str>) -> Result<()> {
+    extract_zip_with_progress(archive, dest, jobs, password, &|_, _, _| {})
+}
+
+/// Same as [`extract_zip`], reporting `(已完成文件数, 文件总数, 已处理字节数)`
+/// to `progress` while the workers write data.
+///
+/// The callback is invoked from several worker threads at once and therefore
+/// has to be `Sync`; it is already throttled by file count and by a byte step,
+/// so callers need not debounce it further. Progress is reported only: the
+/// validation, staging-directory and atomic-rename guarantees of [`extract_zip`]
+/// are unchanged, and a callback that panics cannot leave a partial destination
+/// behind because it runs before the final rename just like any other failure.
+pub fn extract_zip_with_progress(
+    archive: &Path,
+    dest: &Path,
+    jobs: usize,
+    password: Option<&str>,
+    progress: super::ProgressFn<'_>,
+) -> Result<()> {
+    extract_zip_profiled(
+        archive, dest, jobs, password, progress, false, false, &NO_CANCEL,
+    )
+    .map(|_| ())
+}
+
+/// Same as [`extract_zip_with_progress`], additionally returning a one-line JSON
+/// timing profile of the run.
+///
+/// The profile holds numbers only — durations in microseconds, the effective
+/// worker count, the file count and per-group file/byte counts — and never a
+/// path, an entry name or a password. `balanced` selects the size-aware
+/// scheduler (`true`) instead of the original contiguous chunks (`false`);
+/// `auto` derives the worker count from the declared sizes with
+/// [`crate::schedule::auto_jobs`] and implies `balanced`. The `jobs` bounds
+/// (`1..=32`), the preflight, the progress reporting, the staging directory and
+/// the atomic rename are the same as in [`extract_zip_with_progress`].
+///
+/// `cancel` is polled by every worker before opening the next entry and before
+/// each `write_all`, and once after the preflight and again right before the
+/// publish rename. A cancelled run fails with an error and the staging
+/// directory is dropped automatically, so no partial destination appears.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_zip_profiled(
+    archive: &Path,
+    dest: &Path,
+    jobs: usize,
+    password: Option<&str>,
+    progress: super::ProgressFn<'_>,
+    balanced: bool,
+    auto: bool,
+    cancel: &AtomicBool,
+) -> Result<String> {
     if !(1..=MAX_JOBS).contains(&jobs) {
         bail!("jobs must be between 1 and {MAX_JOBS}, got {jobs}");
     }
+    let started = Instant::now();
     let dest = resolve_dest(dest)?;
     ensure_absent(&dest)?;
     let parent = dest
@@ -473,7 +756,12 @@ pub fn extract_zip(archive: &Path, dest: &Path, jobs: usize, password: Option<&s
     let mut zip = open_archive(archive)?;
     let plan = preflight(&mut zip, archive, password)?;
     drop(zip);
+    let preflight_us = started.elapsed().as_micros() as u64;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("extraction cancelled");
+    }
 
+    let dirs_started = Instant::now();
     let temp: TempDir = Builder::new()
         .prefix(".newzip-")
         .tempdir_in(&parent)
@@ -484,25 +772,58 @@ pub fn extract_zip(archive: &Path, dest: &Path, jobs: usize, password: Option<&s
         fs::create_dir_all(root.join(path))
             .with_context(|| format!("creating directory {}", path.display()))?;
     }
+    let dirs_us = dirs_started.elapsed().as_micros() as u64;
 
-    if !plan.files.is_empty() {
-        // At most `jobs` chunks; every chunk owns its file handle and archive.
-        let workers = jobs.min(plan.files.len());
-        let chunk_size = plan.files.len().div_ceil(workers);
-        plan.files
-            .par_chunks(chunk_size)
-            .try_for_each(|chunk| extract_chunk(archive, &root, password, chunk))?;
-    }
+    let work_started = Instant::now();
+    let tasks = plan.files.len();
+    let files: Vec<&PlannedFile> = plan.files.iter().collect();
+    let sizes: Vec<u64> = plan.files.iter().map(|file| file.size).collect();
+    let balanced = balanced || auto;
+    let jobs = if auto {
+        crate::schedule::auto_jobs(&sizes, jobs).clamp(1, MAX_JOBS)
+    } else {
+        jobs
+    };
+    let groups = if balanced {
+        scheduled_groups(&files, &sizes, jobs, true)?
+    } else {
+        contiguous_groups(&files, jobs)
+    };
+
+    let stats = if files.is_empty() {
+        Vec::new()
+    } else {
+        let sink = super::ProgressSink::new(progress);
+        sink.start(tasks);
+        run_groups(archive, &root, password, groups, Some(&sink), cancel)?
+    };
+    let work_us = work_started.elapsed().as_micros() as u64;
 
     // Re-check right before the rename to narrow races with other processes.
+    let publish_started = Instant::now();
+    if cancel.load(Ordering::Relaxed) {
+        bail!("extraction cancelled");
+    }
     ensure_absent(&dest)?;
     let staged = temp.keep();
-    if let Err(error) = fs::rename(&staged, &dest) {
+    if let Err(error) = rename_stage(&staged, &dest) {
         let _ = fs::remove_dir_all(&staged);
         return Err(error)
             .with_context(|| format!("moving extracted data into {}", dest.display()));
     }
-    Ok(())
+    let publish_us = publish_started.elapsed().as_micros() as u64;
+
+    Ok(Profile {
+        preflight_us,
+        dirs_us,
+        work_us,
+        publish_us,
+        total_us: started.elapsed().as_micros() as u64,
+        jobs,
+        tasks,
+        groups: stats,
+    }
+    .to_json())
 }
 
 /// Compares the entry list a caller displayed against a freshly read listing.
@@ -597,11 +918,28 @@ pub fn extract_selected(
     dest: &Path,
     password: Option<&str>,
 ) -> Result<()> {
+    extract_selected_with_progress(archive, expected, indices, dest, password, &|_, _, _| {})
+}
+
+/// Same as [`extract_selected`], reporting `(已完成文件数, 文件总数, 已处理字节数)`
+/// to `progress` for the selected files.
+///
+/// The total counts only the selected file entries. 7z/RAR archives are still
+/// delegated to the bundled engine, which reports `(0, 0, 0)` once at the start.
+pub fn extract_selected_with_progress(
+    archive: &Path,
+    expected: &[crate::Entry],
+    indices: &[usize],
+    dest: &Path,
+    password: Option<&str>,
+    progress: super::ProgressFn<'_>,
+) -> Result<()> {
     if super::is_seven_container(archive)? {
         // 7z/RAR 走随包引擎的既有加固路径；ZIP 预检只处理 ZIP 容器。
+        progress(0, 0, 0);
         return crate::seven::extract_selected(archive, expected, indices, dest, password);
     }
-    extract_selected_zip(archive, expected, indices, dest, password)
+    extract_selected_zip(archive, expected, indices, dest, password, Some(progress))
 }
 
 /// ZIP half of [`extract_selected`].
@@ -611,6 +949,7 @@ fn extract_selected_zip(
     indices: &[usize],
     dest: &Path,
     password: Option<&str>,
+    progress: Option<super::ProgressFn<'_>>,
 ) -> Result<()> {
     let current = crate::list(archive)?;
     verify_snapshot(&current, expected, archive)?;
@@ -669,20 +1008,25 @@ fn extract_selected_zip(
         }
     }
 
-    let mut buf = vec![0_u8; READ_BUF];
-    for file in &chosen_files {
-        let target = root.join(&file.path);
-        let mut entry = open_entry(&mut zip, file.index, password, &file.path, file.encrypted)?;
-        let mut out =
-            File::create_new(&target).with_context(|| format!("creating {}", target.display()))?;
-        stream_and_verify(&mut entry, file.size, &mut buf, |data| out.write_all(data))
-            .with_context(|| entry_context(&file.path, file.encrypted))?;
+    // The selection is unpacked by the same group executor as a full
+    // extraction, fixed at 4 balanced workers; each worker opens its own
+    // archive handle, so the preflight handle is released first. Selection
+    // extraction is intentionally not cancellable.
+    drop(zip);
+    let sink = progress.map(super::ProgressSink::new);
+    if let Some(sink) = &sink {
+        sink.start(chosen_files.len());
+    }
+    if !chosen_files.is_empty() {
+        let sizes: Vec<u64> = chosen_files.iter().map(|file| file.size).collect();
+        let groups = scheduled_groups(&chosen_files, &sizes, SELECTED_JOBS, true)?;
+        run_groups(archive, &root, password, groups, sink.as_ref(), &NO_CANCEL)?;
     }
 
     // Re-check right before the rename to narrow races with other processes.
     ensure_absent(&dest)?;
     let staged = temp.keep();
-    if let Err(error) = fs::rename(&staged, &dest) {
+    if let Err(error) = rename_stage(&staged, &dest) {
         let _ = fs::remove_dir_all(&staged);
         return Err(error)
             .with_context(|| format!("moving extracted data into {}", dest.display()));
@@ -1105,6 +1449,21 @@ mod tests {
     }
 
     #[test]
+    fn rename_stage_refuses_existing_destination() {
+        let td = tempfile::tempdir().unwrap();
+        let staged = td.path().join("staged");
+        let dest = td.path().join("dest");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new.txt"), b"new").unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("old.txt"), b"old").unwrap();
+
+        assert!(rename_stage(&staged, &dest).is_err());
+        assert_eq!(fs::read(dest.join("old.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(staged.join("new.txt")).unwrap(), b"new");
+    }
+
+    #[test]
     fn extract_selected_writes_only_selection_with_implicit_parents() {
         let td = tempfile::tempdir().unwrap();
         let archive = plain_archive(td.path());
@@ -1313,6 +1672,265 @@ mod tests {
         );
         assert!(!wrong.exists());
         assert_eq!(dir_names(td.path()), vec!["decrypted", "secret.zip"]);
+    }
+
+    /// 解压必须把**包内文件级**进度报给回调：总数等于文件数，完成时到达 100%。
+    #[test]
+    fn extraction_reports_file_level_progress() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let dest = td.path().join("out");
+
+        let seen = std::sync::Mutex::new(Vec::<(usize, usize, u64)>::new());
+        extract_zip_with_progress(&archive, &dest, 4, None, &|done, total, bytes| {
+            seen.lock().unwrap().push((done, total, bytes));
+        })
+        .unwrap();
+
+        let events = seen.into_inner().unwrap();
+        assert!(!events.is_empty(), "必须有进度回调");
+        // 总数固定为文件数（目录条目不算文件）。
+        assert!(
+            events.iter().all(|(_, total, _)| *total == 3),
+            "文件总数必须始终为 3：{events:?}"
+        );
+        let last = events.last().unwrap();
+        assert_eq!((last.0, last.1), (3, 3), "最后必须报告 100%");
+        // 字节数只增不减，且与实际落盘字节一致。
+        let mut previous = 0;
+        for (_, _, bytes) in &events {
+            assert!(*bytes >= previous, "字节数不得回退");
+            previous = *bytes;
+        }
+        assert_eq!(previous, 5 + 4 + 5, "已处理字节数应等于文件内容总长");
+    }
+
+    /// 进度回调里置位 `cancel`：任务返回错误，目标与暂存目录都不留下。
+    #[test]
+    fn controlled_extraction_cancels_from_progress_without_destination() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let dest = td.path().join("out");
+
+        let cancel = AtomicBool::new(false);
+        let result = crate::extract_controlled(
+            &archive,
+            &dest,
+            4,
+            None,
+            &|done, _, _| {
+                if done > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            "balanced",
+            &cancel,
+        );
+
+        assert!(result.is_err(), "回调中取消必须让解压返回错误");
+        assert!(!dest.exists(), "取消不得留下目标目录");
+        assert_eq!(
+            dir_names(td.path()),
+            vec!["plain.zip"],
+            "取消必须自动清理暂存目录"
+        );
+    }
+
+    /// 只解压所选条目时，进度总数只算**选中的文件**，不含未选中的条目。
+    #[test]
+    fn selected_extraction_reports_only_selected_files() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let entries = crate::list(&archive).unwrap();
+        let dest = td.path().join("out");
+        let selected = [index_of(&entries, "a.txt")];
+
+        let seen = std::sync::Mutex::new(Vec::<(usize, usize, u64)>::new());
+        extract_selected_with_progress(
+            &archive,
+            &entries,
+            &selected,
+            &dest,
+            None,
+            &|done, total, _| {
+                seen.lock().unwrap().push((done, total, 0));
+            },
+        )
+        .unwrap();
+
+        let events = seen.into_inner().unwrap();
+        assert!(!events.is_empty(), "必须有进度回调");
+        assert!(
+            events.iter().all(|(_, total, _)| *total == 1),
+            "总数只算选中的文件：{events:?}"
+        );
+        assert_eq!(events.last().unwrap().0, 1, "最后必须报告 100%");
+    }
+
+    /// 选中的条目为空目录时没有文件可写，但总数仍必须已知（0），界面按不确定
+    /// 进度显示，绝不能报告一个假的百分比。
+    #[test]
+    fn selected_directory_reports_zero_total() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let entries = crate::list(&archive).unwrap();
+        let dest = td.path().join("out");
+        let selected = [index_of(&entries, "empty/")];
+
+        let seen = std::sync::Mutex::new(Vec::<(usize, usize, u64)>::new());
+        extract_selected_with_progress(
+            &archive,
+            &entries,
+            &selected,
+            &dest,
+            None,
+            &|done, total, _| {
+                seen.lock().unwrap().push((done, total, 0));
+            },
+        )
+        .unwrap();
+
+        let events = seen.into_inner().unwrap();
+        assert!(!events.is_empty(), "必须有进度回调");
+        assert!(
+            events.iter().all(|(_, total, _)| *total == 0),
+            "没有文件时总数为 0：{events:?}"
+        );
+    }
+
+    /// 计时剖析输出必须是一行、只含数字的合法 JSON，且各组文件数之和等于任务数。
+    #[test]
+    fn profiled_extraction_reports_numeric_timing_fields() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = plain_archive(td.path());
+        let dest = td.path().join("out");
+
+        let json = extract_zip_profiled(
+            &archive,
+            &dest,
+            2,
+            None,
+            &|_, _, _| {},
+            true,
+            false,
+            &NO_CANCEL,
+        )
+        .unwrap();
+
+        assert!(!json.contains('\n'), "剖析输出必须是单行：{json}");
+        for key in [
+            "\"preflight_us\":",
+            "\"dirs_us\":",
+            "\"work_us\":",
+            "\"publish_us\":",
+            "\"total_us\":",
+            "\"jobs\":",
+            "\"tasks\":3",
+            "\"groups\":[",
+        ] {
+            assert!(json.contains(key), "缺少字段 {key}：{json}");
+        }
+        // 只含数字、键名和 JSON 标点，绝不含路径或密码。
+        assert!(
+            json.chars().all(|ch| {
+                ch.is_ascii_digit() || ch.is_ascii_lowercase() || "{}[],:_\"".contains(ch)
+            }),
+            "剖析输出只能包含数字与 JSON 结构：{json}"
+        );
+        let files: usize = json
+            .split("\"files\":")
+            .skip(1)
+            .map(|part| {
+                part.split(|ch: char| !ch.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(files, 3, "各组文件数之和必须等于任务数：{json}");
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"alpha");
+    }
+
+    /// 自动并行度：任务数为 0（只有目录条目）时也必须成功，且没有任何分组。
+    #[test]
+    fn profiled_extraction_of_zero_files_reports_no_groups() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("dirs.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.add_directory("only/", options).unwrap();
+        zip.finish().unwrap();
+        let dest = td.path().join("out");
+
+        let json = extract_zip_profiled(
+            &archive,
+            &dest,
+            4,
+            None,
+            &|_, _, _| {},
+            false,
+            true,
+            &NO_CANCEL,
+        )
+        .unwrap();
+
+        assert!(json.contains("\"tasks\":0"), "任务数必须为 0：{json}");
+        assert!(json.contains("\"groups\":[]"), "不得有分组：{json}");
+        assert!(dest.join("only").is_dir());
+    }
+
+    /// 并行选中解压不得写出任何未选中的文件，且选中内容必须完整。
+    #[test]
+    fn parallel_selected_extraction_writes_only_the_selection() {
+        let td = tempfile::tempdir().unwrap();
+        let archive = td.path().join("many.zip");
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for index in 0..24 {
+            zip.start_file(format!("d{}/f{index}.txt", index % 3), options)
+                .unwrap();
+            zip.write_all(format!("payload-{index}").as_bytes())
+                .unwrap();
+        }
+        zip.finish().unwrap();
+
+        let entries = crate::list(&archive).unwrap();
+        let selected: Vec<usize> = (0..24).filter(|index| index % 4 == 0).collect();
+        let dest = td.path().join("out");
+        extract_selected(&archive, &entries, &selected, &dest, None).unwrap();
+
+        let mut written: Vec<String> = Vec::new();
+        let mut stack = vec![dest.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    written.push(
+                        path.strip_prefix(&dest)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        written.sort();
+        let mut expected: Vec<String> = (0..24)
+            .filter(|index| index % 4 == 0)
+            .map(|index| format!("d{}/f{index}.txt", index % 3))
+            .collect();
+        expected.sort();
+        assert_eq!(written, expected, "只能写出选中的文件");
+        for index in (0..24).filter(|index| index % 4 == 0) {
+            let relative = format!("d{}/f{index}.txt", index % 3);
+            assert_eq!(
+                fs::read(dest.join(relative)).unwrap(),
+                format!("payload-{index}").into_bytes()
+            );
+        }
     }
 
     /// CRC-32 over `data`, matching the value a ZIP central directory stores

@@ -3,24 +3,53 @@
 //! 本模块只负责 ZIP / 7Z / TAR / GZIP / BZIP2 / XZ 的界面与后台调用，不修改
 //! 主入口的快捷键或其它模块。真正压缩时使用 NewZip 同目录的 `7z.exe` 和
 //! `7z.dll`：后台线程直接 `Command::new`，不经过 shell，Windows 下不创建控制台
-//! 窗口，stdin 为空，并关闭 7z 的通配符解析。
+//! 窗口；未设置密码时 stdin 为 null，设置密码时 stdin 为管道（只喂密码，随后
+//! 关闭），并关闭 7z 的通配符解析。
 //!
 //! 安全约束：
 //! * 输入全部规范化为绝对路径，并拒绝链接、重解析点以及目录树中的同类对象。
 //! * 只把文件/文件夹的顶层名称交给 7z，避免把用户的绝对目录结构写进压缩包。
 //! * 拒绝同名顶层输入，也拒绝输出位于任何输入目录树内。
 //! * 输出先写进目标父目录中的临时子目录，自测通过后才以不覆盖方式落位。
-//! * 不设置、不传递密码；需要加密 ZIP 时使用主界面的新建 ZIP 功能。
+//! * 仅 7Z 可选启用密码；命令行只出现裸 `-p`（不含值），真实密码通过
+//!   piped stdin 写入：创建时写两行相同密码（输入 + 确认），自测时写一行。
+//! * 密码使用 [`SecretString`] 包装，`Debug` 仅输出占位；不会写入命令行、日志、
+//!   文件或环境变量；字节数受 [`MAX_PASSWORD_BYTES`] 限制，拒绝换行和 NUL。
+//! * 需要加密 ZIP 时使用主界面的新建 ZIP 功能。
+//!
+//! 输入区：
+//! * 复用共享的 `crate::input_picker`：计数、继续添加、滚动列表和逐项移除都由组件
+//!   负责；组件回报列表是否变化，本模块据此重算预填的保存位置。
+//!
+//! 与设置中心（`crate::options::Options`）的对接方式：
+//! * 菜单「其他格式压缩…」：主入口调用 `app.extra.advanced(&app.options)`，
+//!   草稿按当前设置预填默认格式、压缩等级、固实、分卷大小、传统分卷与压缩后校验。
+//! * **未指明格式的压缩入口**（首页「选择文件/选择文件夹」、Ctrl+N、拖入普通项目、
+//!   资源管理器右键 `--pack`）：全局默认只有「ZIP + 标准等级 + 不分卷 + 不校验」时
+//!   主入口沿用 [`crate::extras::uses_plain_zip_defaults`] 判定的主界面 ZIP 面板
+//!   （可设 AES-256 密码）；其余默认值一律调用
+//!   `app.extra.advanced_with(inputs, &app.options)`，由本模块按实际格式与参数建包，
+//!   本批输入用现有 `add_inputs` 预填，保存位置照旧自动避让重名。
+//! * 显式命令（如「新建 ZIP」「新建 7Z」「新建 TAR」）：主入口调用
+//!   `app.extra.open_format(code, &app.options)`（可再加本批输入用
+//!   `open_format_with`）；`code` 与 `options.format` 同义
+//!   （0 ZIP / 1 7Z / 2 TAR / 3 GZIP / 4 BZIP2 / 5 XZ），未认识的编码回退 ZIP。
+//!   显式命令只固定格式，其余参数仍取当前设置。
+//! * 设置只在创建新草稿的那一刻读取；已打开的草稿、正在执行的任务和完成报告
+//!   不受设置改动影响。草稿或报告尚未关闭时，重复的打开请求会被忽略，避免
+//!   覆盖用户已经填写的输入。
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::fmt;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
+use zeroize::Zeroize as _;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2,
@@ -40,12 +69,212 @@ const WARN_BG: Color32 = Color32::from_rgb(0xFF, 0xF7, 0xE6);
 
 /// 7z 分卷大小的上限（MiB）。
 const MAX_SPLIT_MIB: u64 = 1_048_576;
+/// 传统分卷单卷大小上限（MiB，严格小于 4 GiB）。
+const MAX_CLASSIC_MIB: u64 = 4095;
 /// 7z 进度轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// 错误日志最多展示的字符数，避免界面被超长输出撑开。
 const MAX_ERROR_CHARS: usize = 720;
+/// 密码字节上限，防止超长输入撑满管道；与校验和界面提示共用。
+const MAX_PASSWORD_BYTES: usize = 256;
+/// 自动挑选保存名称时最多尝试的序号，避免病态目录下一直循环。
+const MAX_NAME_ATTEMPTS: usize = 10_000;
+/// `options.format` 的编码顺序：0 ZIP / 1 7Z / 2 TAR / 3 GZIP / 4 BZIP2 / 5 XZ。
+const FORMAT_CODES: [Format; 6] = [
+    Format::Zip,
+    Format::SevenZ,
+    Format::Tar,
+    Format::Gzip,
+    Format::Bzip2,
+    Format::Xz,
+];
 
 type Outcome = Result<(String, Option<PathBuf>), String>;
+
+/// 未指明格式的压缩入口是否可以沿用主界面 ZIP 面板（`jobs.pack`，含 AES-256 密码）：
+/// 只有全局默认正好是「ZIP + 标准等级 + 不分卷 + 不校验」时才成立。
+///
+/// 这里的「标准」与 [`Level::from_code`] 一致：`compression_level` 落在 4..=6。
+/// 其余任何默认值（7Z/TAR 等格式、快速或最大等级、分卷、传统分卷、压缩后校验）
+/// 都改用 [`Extra::advanced_with`]，由本模块按实际格式与参数建包，绝不悄悄降级成
+/// 普通 ZIP。纯函数，不读磁盘、不改任何设置。
+pub(super) fn uses_plain_zip_defaults(options: &crate::options::Options) -> bool {
+    options.format == 0
+        && Level::from_code(options.compression_level) == Level::Standard
+        && options.split_mib == 0
+        && !options.verify_after
+        && !options.classic_split
+}
+
+/// 密码的安全包装：`Debug` / `Display` 只输出占位；丢弃时归零内存。
+///
+/// 只能经由 [`SecretString::validate`] 从通过校验的明文构造。
+/// 严禁将 `expose` 的内容放进日志、命令行、文件或环境变量。
+struct SecretString(String);
+
+impl SecretString {
+    /// 校验密码草稿：非空、与确认一致、无 `\r`/`\n`/NUL、字节数受限。
+    ///
+    /// 校验失败不返回任何秘密内容。成功后调用方应清空输入框。
+    fn validate(secret: &str, confirm: &str) -> Result<Self, String> {
+        if secret.is_empty() {
+            return Err("请输入密码，或取消勾选密码保护".to_owned());
+        }
+        if secret.len() > MAX_PASSWORD_BYTES {
+            return Err(format!("密码不能超过 {MAX_PASSWORD_BYTES} 字节"));
+        }
+        if secret.contains(['\r', '\n', '\0']) {
+            return Err("密码不能包含换行或空字节".to_owned());
+        }
+        if secret != confirm {
+            return Err("两次输入的密码不一致".to_owned());
+        }
+        Ok(Self(secret.to_owned()))
+    }
+
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretString([redacted])")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // 归零堆缓冲，确保退出作用域后不残留明文。
+        self.0.zeroize();
+    }
+}
+
+/// 界面里的密码输入框：丢弃时清零，支持显隐切换。
+#[derive(Default)]
+struct SecretInput {
+    text: String,
+    visible: bool,
+}
+
+impl SecretInput {
+    fn clear(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+impl Drop for SecretInput {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// 7Z 密码选项：可选启用、需两次输入一致、可加密文件名。
+#[derive(Default)]
+struct PasswordDraft {
+    enabled: bool,
+    encrypt_names: bool,
+    secret: SecretInput,
+    confirm: SecretInput,
+}
+
+impl PasswordDraft {
+    fn clear(&mut self) {
+        self.secret.clear();
+        self.confirm.clear();
+        self.enabled = false;
+        self.encrypt_names = false;
+    }
+
+    /// 只做校验、不消费输入框内容；用于在其它检查之前快速失败。
+    fn check(&self) -> Result<(), String> {
+        if self.enabled {
+            SecretString::validate(&self.secret.text, &self.confirm.text)?;
+        }
+        Ok(())
+    }
+
+    /// 校验并取出密码；草稿里的输入随即被清零。
+    fn take(&mut self) -> Result<Option<SecretString>, String> {
+        if !self.enabled {
+            self.clear();
+            return Ok(None);
+        }
+        let password = SecretString::validate(&self.secret.text, &self.confirm.text);
+        if password.is_ok() {
+            self.clear();
+        }
+        password.map(Some)
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, allow_encrypt_names: bool) {
+        let was_enabled = self.enabled;
+        ui.checkbox(
+            &mut self.enabled,
+            RichText::new("使用密码保护（AES-256，可选）")
+                .size(13.0)
+                .color(NAVY),
+        );
+        if was_enabled && !self.enabled {
+            self.clear();
+        }
+        if !self.enabled {
+            return;
+        }
+
+        ui.add_space(4.0);
+        let visible = self.secret.visible;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("密码").size(12.0).color(MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.secret.text)
+                    .password(!visible)
+                    .hint_text("输入密码")
+                    .desired_width(240.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("确认").size(12.0).color(MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.confirm.text)
+                    .password(!visible)
+                    .hint_text("再次输入密码")
+                    .desired_width(240.0),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.secret.visible,
+                RichText::new("显示密码").size(12.0).color(MUTED),
+            );
+            if allow_encrypt_names {
+                ui.checkbox(
+                    &mut self.encrypt_names,
+                    RichText::new("加密文件名（打开列表也需要密码）")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
+        });
+        note(
+            ui,
+            "密码仅通过 stdin 交给 7z，不出现在命令行或日志；创建时写两行相同密码（输入+确认），自测写一行。",
+        );
+    }
+}
+
+/// 已校验的密码配置，随 [`Plan`] 移入后台线程。
+#[derive(Debug)]
+struct PasswordSpec {
+    secret: SecretString,
+    encrypt_names: bool,
+}
 
 /// 其他格式压缩对话框的状态。默认关闭，可直接放进 GUI 的 `Default` 容器。
 #[derive(Default)]
@@ -67,18 +296,106 @@ impl Drop for Extra {
 }
 
 impl Extra {
+    pub(super) fn has_inputs(&self) -> bool {
+        (self.open && !self.draft.inputs.is_empty())
+            || self.worker.is_some()
+            || self.report.is_some()
+    }
+
     /// 是否有本模块的草稿、进度、结果，或主入口的提示框正在显示。
     pub(super) fn active(&self) -> bool {
         self.prompt.active() || self.open || self.worker.is_some() || self.report.is_some()
     }
 
-    /// 从菜单“其他格式压缩…”打开一个新的空白草稿。
-    pub(super) fn advanced(&mut self) {
-        if self.prompt.active() || self.worker.is_some() || self.report.is_some() {
+    /// 是否接受新一批待压缩的输入（拖入或命令行打包）：
+    /// 只有本模块的高级压缩草稿处于可编辑状态时才是真；提示框、后台进度或
+    /// 完成报告期间一律拒绝，避免覆盖用户正在查看的内容。
+    pub(super) fn accepts_pack_drop(&self) -> bool {
+        !self.prompt.active() && self.open && self.worker.is_none() && self.report.is_none()
+    }
+
+    /// 把新一批输入并进当前草稿：单文件格式只留首个项目，其余去重追加。
+    ///
+    /// 只有可编辑的草稿才接受输入；列表真的变了才返回 `true`，此时按新输入
+    /// 重算预填的保存位置，用户自己选过的路径保持不动。
+    pub(super) fn append_pack_inputs(&mut self, paths: Vec<PathBuf>) -> bool {
+        if !self.accepts_pack_drop() {
+            return false;
+        }
+        let single = self.draft.format.single_only();
+        let changed = crate::input_picker::append(
+            &mut self.draft.inputs,
+            paths,
+            single,
+            &mut self.draft.error,
+        );
+        if changed {
+            prefill_destination(&mut self.draft);
+        }
+        changed
+    }
+
+    /// 从菜单“其他格式压缩…”打开新草稿：格式取设置中心的默认压缩格式，
+    /// 等级 / 固实 / 分卷 / 校验等默认值同样来自当前 [`Options`](crate::options::Options)。
+    ///
+    /// 已有草稿、进度或报告时不重开，避免覆盖用户正在填写的内容。
+    pub(super) fn advanced(&mut self, options: &crate::options::Options) {
+        self.open_seed(None, options, Vec::new());
+    }
+
+    /// 未指明格式的压缩入口（首页压缩、Ctrl+N、普通拖入、右键 `--pack`）：
+    /// 按全局默认格式与参数建草稿，并用现有 [`add_inputs`] 预填本批输入，
+    /// 保存位置照旧自动避让重名。默认值正好是「ZIP + 标准 + 不分卷 + 不校验」时
+    /// 主入口会改用主界面 ZIP 面板（见 [`uses_plain_zip_defaults`]），不会走到这里。
+    pub(super) fn advanced_with(
+        &mut self,
+        inputs: Vec<PathBuf>,
+        options: &crate::options::Options,
+    ) {
+        self.open_seed(None, options, inputs);
+    }
+
+    /// 显式命令入口（如「新建 7Z」「新建 TAR」）：只固定格式，其余参数取当前设置。
+    ///
+    /// `code` 与 `options.format` 同义（0 ZIP / 1 7Z / 2 TAR / 3 GZIP / 4 BZIP2 /
+    /// 5 XZ）；未认识的编码回退 ZIP。主入口用法示例：
+    ///
+    /// ```ignore
+    /// app.extra.open_format(1, &app.options); // 菜单「新建 7Z」
+    /// ```
+    ///
+    /// 仅单测使用：生产路径统一走 [`Extra::open_format_with`]。
+    #[cfg(test)]
+    pub(super) fn open_format(&mut self, code: u32, options: &crate::options::Options) {
+        self.open_seed(Some(Format::from_code(code)), options, Vec::new());
+    }
+
+    /// 显式命令 + 本批输入（如首页「新建 7Z」带上了刚选的文件）。
+    pub(super) fn open_format_with(
+        &mut self,
+        code: u32,
+        inputs: Vec<PathBuf>,
+        options: &crate::options::Options,
+    ) {
+        self.open_seed(Some(Format::from_code(code)), options, inputs);
+    }
+
+    /// 共用入口：`format` 为 `Some` 时按显式命令固定，否则取默认格式。
+    /// 设置只在创建草稿这一刻读取，已打开的草稿不随设置改动。
+    fn open_seed(
+        &mut self,
+        format: Option<Format>,
+        options: &crate::options::Options,
+        inputs: Vec<PathBuf>,
+    ) {
+        if self.prompt.active() || self.open || self.worker.is_some() || self.report.is_some() {
             return;
         }
+        self.draft = Draft::from_options(format, options);
+        // 输入走与编辑器同一个入口：单文件格式只留首个项目，其余去重追加，
+        // 并据此预填保存位置。
+        add_inputs(&mut self.draft, inputs);
         self.open = true;
-        self.draft = Draft::default();
     }
 
     /// 每帧由主入口调用。完成报告被用户关闭时一次性返回结果：
@@ -281,6 +598,7 @@ impl Extra {
             ui.separator();
             ui.add_space(10.0);
             ui.horizontal(|ui| {
+                ui.label(RichText::new("按回车或 Esc 关闭").size(12.0).color(MUTED));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if primary(ui, "完成", true).clicked() {
                         dismiss = true;
@@ -289,6 +607,15 @@ impl Extra {
                 });
             });
         });
+
+        // 回车或 Esc 与点「完成」等价：结果已经显示过，关闭只是继续操作。
+        if !dismiss
+            && ctx.input(|input| {
+                input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Escape)
+            })
+        {
+            dismiss = true;
+        }
 
         if dismiss {
             self.report.take().map(|report| report.outcome)
@@ -314,14 +641,12 @@ enum Format {
 }
 
 impl Format {
-    const ALL: [Self; 6] = [
-        Self::Zip,
-        Self::SevenZ,
-        Self::Tar,
-        Self::Gzip,
-        Self::Bzip2,
-        Self::Xz,
-    ];
+    const ALL: [Self; 6] = FORMAT_CODES;
+
+    /// 从 `options.format` 的编码映射到格式；未认识的编码回退 ZIP（模块默认）。
+    fn from_code(code: u32) -> Self {
+        FORMAT_CODES.get(code as usize).copied().unwrap_or_default()
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -376,7 +701,18 @@ impl Format {
     }
 
     fn supports_split(self) -> bool {
+        matches!(self, Self::SevenZ | Self::Zip)
+    }
+
+    fn supports_password(self) -> bool {
         matches!(self, Self::SevenZ)
+    }
+
+    /// ZIP 分卷（数字 `.zip.001 …` 与传统 `.z01 … .zip`）由原生库写入，
+    /// 底层 `create_zip_split` / `create_zip_classic` 已接受 AES-256 密码；
+    /// 不分卷的 ZIP 仍引导到主界面「新建 ZIP」。
+    fn supports_zip_split_password(self) -> bool {
+        matches!(self, Self::Zip)
     }
 
     fn auto_open(self) -> bool {
@@ -403,6 +739,16 @@ enum Level {
 impl Level {
     const ALL: [Self; 3] = [Self::Fast, Self::Standard, Self::Maximum];
 
+    /// `options.compression_level`：0–3 为快速，4–6 为标准，7 及以上为最大；
+    /// 未支持的级别（如 TAR）在 `Format::compression_level` 中过滤，不强制映射。
+    fn from_code(code: u32) -> Self {
+        match code {
+            0..=3 => Self::Fast,
+            4..=6 => Self::Standard,
+            _ => Self::Maximum,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Fast => "快速",
@@ -418,6 +764,16 @@ impl Level {
             Self::Maximum => 9,
         }
     }
+
+    /// 原生 ZIP 创建使用的 deflate 等级。默认档与库默认（flate2 等级 6）一致，
+    /// 只有快速/最大档才显式传入。
+    fn zip_level(self) -> Option<u32> {
+        match self {
+            Self::Fast => Some(1),
+            Self::Standard => None,
+            Self::Maximum => Some(9),
+        }
+    }
 }
 
 struct Draft {
@@ -426,7 +782,16 @@ struct Draft {
     level: Level,
     solid: bool,
     split: String,
+    /// ZIP 专用：勾选后分卷使用传统 `.z01 … .zip` 布局，否则为数字 `.zip.001 …`。
+    classic: bool,
+    /// 压缩完成后是否立即自测产物；默认由设置中心给出，用户可逐次改。
+    verify: bool,
+    password: PasswordDraft,
     destination: Option<PathBuf>,
+    /// 保存位置是否还是自动预填的值；用户另行选择后为 `false`，预填提示随之消失。
+    prefilled: bool,
+    /// 是否展开低频选项（分卷、固实、密码）；默认折叠，只有默认值本身用到时才展开。
+    more: bool,
     error: Option<String>,
 }
 
@@ -439,9 +804,132 @@ impl Default for Draft {
             // 7z 默认固实；用户取消勾选时显式传 -ms=off。
             solid: true,
             split: String::new(),
+            classic: false,
+            verify: true,
+            password: PasswordDraft::default(),
             destination: None,
+            prefilled: false,
+            more: false,
             error: None,
         }
+    }
+}
+
+impl Draft {
+    /// 按设置中心当前偏好初始化草稿；`format` 为 `None` 时取全局默认格式。
+    ///
+    /// 只读取，不保存：用户在草稿里改的参数仅本次有效。分卷大小沿用
+    /// `options.split_mib`（0 = 不分卷）；传统分卷与压缩后校验分别取自
+    /// `options.classic_split` / `options.verify_after`。
+    fn from_options(format: Option<Format>, options: &crate::options::Options) -> Self {
+        let split = if options.split_mib == 0 {
+            String::new()
+        } else {
+            options.split_mib.to_string()
+        };
+        Self {
+            format: format.unwrap_or_else(|| Format::from_code(options.format)),
+            level: Level::from_code(options.compression_level),
+            // 固实默认值跟随设置；格式不支持时在准备计划时被忽略。
+            solid: options.solid,
+            // 默认已经用到分卷时才展开「更多选项」，否则低频项一律折叠。
+            more: !split.is_empty(),
+            split,
+            classic: options.classic_split,
+            verify: options.verify_after,
+            ..Self::default()
+        }
+    }
+
+    /// 关键参数一行摘要（格式、实际等级、分卷、校验、固实、是否加密）。
+    ///
+    /// 只用于界面展示，**绝不含密码本身**：加密状态只写"加密"。
+    fn param_line(&self) -> String {
+        let mut parts = vec![self.format.label().to_owned()];
+        match self.format.compression_level(self.level) {
+            Some(level) => parts.push(format!("{}等级 -mx={level}", self.level.label())),
+            None => parts.push("仅打包（不压缩）".to_owned()),
+        }
+        if self.format.supports_solid() {
+            parts.push(if self.solid { "固实" } else { "非固实" }.to_owned());
+        }
+        if self.format.supports_split() {
+            let split = self.split.trim();
+            if split.is_empty() {
+                parts.push("不分卷".to_owned());
+            } else if self.format == Format::Zip && self.classic {
+                parts.push(format!("传统分卷 {split} MiB"));
+            } else {
+                parts.push(format!("分卷 {split} MiB"));
+            }
+        }
+        parts.push(
+            if self.verify {
+                "压缩后校验"
+            } else {
+                "不校验"
+            }
+            .to_owned(),
+        );
+        let zip_split =
+            self.format.supports_zip_split_password() && self.split_mib_parsed().is_some();
+        if (self.format.supports_password() || zip_split) && self.password.enabled {
+            parts.push("AES-256 加密".to_owned());
+        }
+        parts.join(" · ")
+    }
+
+    /// 当前格式的算法限制说明；没有限制时返回 `None`。纯展示，不改变任何参数。
+    fn limitation(&self) -> Option<String> {
+        match self.format {
+            Format::Tar => Some("TAR 只打包、不压缩，等级不会改变结果大小。".to_owned()),
+            Format::Gzip | Format::Bzip2 | Format::Xz => Some(format!(
+                "{} 只压缩单个文件，不能选择文件夹，也不支持分卷与密码。",
+                self.format.label()
+            )),
+            Format::Zip => Some(if self.uses_classic_split() {
+                format!(
+                    "ZIP 传统分卷由 NewZip 原生写入，整包须小于 4 GiB；单卷上限 {MAX_CLASSIC_MIB} MiB；可选用 AES-256 密码。"
+                )
+            } else if self.zip_split_password_allowed() {
+                "ZIP 数字分卷由 NewZip 原生写入；可选用 AES-256 密码，密码只经内存传递，不写入命令行或日志。"
+                    .to_owned()
+            } else {
+                "需要加密不分卷 ZIP 时请用主界面「新建 ZIP」的 AES-256 密码；ZIP 分卷可在此设置密码。"
+                    .to_owned()
+            }),
+            Format::SevenZ => Some(
+                "7Z 支持固实与可选 AES-256 密码；分卷会放入目标目录中新建的同名专用文件夹。"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// 是否显示「更多选项」里的低频内容：默认折叠；一旦在「更多选项」里勾上
+    /// 密码保护，就始终显示，避免把已生效的加密设置藏起来。
+    fn shows_more(&self) -> bool {
+        self.more
+            || (self.format.supports_password() && self.password.enabled)
+            || (self.zip_split_password_allowed() && self.password.enabled)
+    }
+
+    /// 当前草稿是否为「ZIP 且已填写分卷大小」——只有这种组合允许在本对话框
+    /// 收集密码；非分卷 ZIP 依旧由主界面「新建 ZIP」处理 AES-256。
+    fn zip_split_password_allowed(&self) -> bool {
+        self.format.supports_zip_split_password() && self.split_mib_parsed().is_some()
+    }
+
+    /// 解析分卷大小文本，只用于判断是否允许密码控件；语义与 `split_mib()`
+    /// 保持一致，但不在这里报错。
+    fn split_mib_parsed(&self) -> Option<u64> {
+        if !self.format.supports_split() {
+            return None;
+        }
+        let text = self.split.trim();
+        if text.is_empty() {
+            return None;
+        }
+        text.parse::<u64>().ok().filter(|value| *value > 0)
     }
 }
 
@@ -457,6 +945,11 @@ impl Draft {
                 "{} 只支持单个文件，请移除多余项目",
                 self.format.label()
             ));
+        }
+        if self.format.supports_password() || self.zip_split_password_allowed() {
+            self.password.check()?;
+        } else {
+            self.password.clear();
         }
 
         let requested = self
@@ -482,13 +975,24 @@ impl Draft {
         if destination.exists() {
             return Err(format!("{} 已存在，未覆盖", destination.display()));
         }
+        // 校验开关随草稿进入计划：默认值来自设置中心，用户可逐次改；
+        // 原生 ZIP 分卷路径据此决定是否复核整组卷。
+        let verify = self.verify;
 
         let volume_dir = if split_mib.is_some() {
-            let dir = volume_directory(&destination)?;
-            if dir.exists() {
-                return Err(format!("分卷专用文件夹 {} 已存在，未覆盖", dir.display()));
+            match self.format {
+                Format::SevenZ => {
+                    let dir = volume_directory(&destination)?;
+                    if dir.exists() {
+                        return Err(format!("分卷专用文件夹 {} 已存在，未覆盖", dir.display()));
+                    }
+                    Some(dir)
+                }
+                // ZIP 数字分卷直接写入目标所在目录，卷名以 <stem>.zip.001 起；
+                // 不建专用文件夹，读取路径（other.rs）按同目录连续卷合并。
+                Format::Zip => None,
+                _ => None,
             }
-            Some(dir)
         } else {
             None
         };
@@ -512,12 +1016,27 @@ impl Draft {
             }
         }
 
+        // 放在最后取密码：前面的校验失败时密码仍留在输入框里，用户不必重打。
+        let password = if self.format.supports_password() || self.zip_split_password_allowed() {
+            let encrypt_names = self.password.encrypt_names && self.format.supports_password();
+            self.password.take()?.map(|secret| PasswordSpec {
+                secret,
+                encrypt_names,
+            })
+        } else {
+            self.password.clear();
+            None
+        };
+
         Ok(Plan {
             inputs,
             format: self.format,
             level: self.level,
             solid: self.solid && self.format.supports_solid(),
             split_mib,
+            classic_split: self.uses_classic_split(),
+            verify,
+            password,
             destination,
             volume_dir,
         })
@@ -537,10 +1056,26 @@ impl Draft {
         let value = text
             .parse::<u64>()
             .map_err(|_| "分卷大小超出范围".to_owned())?;
-        if !(1..=MAX_SPLIT_MIB).contains(&value) {
-            return Err(format!("分卷大小应在 1 到 {MAX_SPLIT_MIB} MiB 之间"));
+        // 传统分卷是 32 位布局：单卷必须明显小于 4 GiB，超出时引导改用数字分卷。
+        let max = if self.uses_classic_split() {
+            MAX_CLASSIC_MIB
+        } else {
+            MAX_SPLIT_MIB
+        };
+        if !(1..=max).contains(&value) {
+            if self.uses_classic_split() && value > MAX_CLASSIC_MIB {
+                return Err(format!(
+                    "传统分卷单卷不能超过 {MAX_CLASSIC_MIB} MiB；更大的卷请取消勾选传统分卷"
+                ));
+            }
+            return Err(format!("分卷大小应在 1 到 {max} MiB 之间"));
         }
         Ok(Some(value))
+    }
+
+    /// 本次草稿是否请求 ZIP 传统分卷（`.z01 … .zip`）布局。
+    fn uses_classic_split(&self) -> bool {
+        self.format == Format::Zip && self.classic && !self.split.trim().is_empty()
     }
 }
 
@@ -551,6 +1086,12 @@ struct Plan {
     level: Level,
     solid: bool,
     split_mib: Option<u64>,
+    /// ZIP 分卷使用传统 `.z01 … .zip` 布局（仅 ZIP 有意义）。
+    classic_split: bool,
+    /// 完成后是否立即自测压缩包；与 `options.verify_after` 对应，只影响本次任务。
+    verify: bool,
+    /// 仅 7Z 或 ZIP 分卷可设置；`Debug` 经 [`SecretString`] 脱敏。
+    password: Option<PasswordSpec>,
     destination: PathBuf,
     volume_dir: Option<PathBuf>,
 }
@@ -558,11 +1099,19 @@ struct Plan {
 impl Plan {
     fn summary(&self) -> String {
         let split = match self.split_mib {
+            Some(mib) if self.classic_split => format!(" · 传统分卷 {mib} MiB"),
             Some(mib) => format!(" · 分卷 {mib} MiB"),
             None => String::new(),
         };
+        let verification = if self.verify { " · 校验" } else { "" };
+        // 只记录“是否加密”，绝不写入密码本身。
+        let encryption = match &self.password {
+            Some(spec) if spec.encrypt_names => " · 加密（含文件名）",
+            Some(_) => " · 加密",
+            None => "",
+        };
         format!(
-            "{} 个项目 · {}{split} → {}",
+            "{} 个项目 · {}{encryption}{split}{verification} → {}",
             self.inputs.len(),
             self.format.label(),
             user_path(&self.destination).display()
@@ -809,6 +1358,41 @@ fn default_destination(inputs: &[PathBuf], format: Format) -> Option<PathBuf> {
     Some(parent.join(format!("{}.{}", name.to_string_lossy(), format.extension())))
 }
 
+/// 在默认保存名上再避开重名：`报表.zip` 已存在就试 `报表 (2).zip`、`报表 (3).zip`…
+///
+/// 只挑选名字，不创建文件；创建时仍会拒绝已存在的目标，二者互为双保险。
+/// 读不到目录信息时退回默认名，由用户在对话框里自行确认。
+fn unique_destination(inputs: &[PathBuf], format: Format) -> Option<PathBuf> {
+    let suggested = default_destination(inputs, format)?;
+    let parent = suggested.parent()?;
+    let stem = suggested.file_stem().and_then(|stem| stem.to_str())?;
+    for attempt in 0..MAX_NAME_ATTEMPTS {
+        let name = if attempt == 0 {
+            format!("{stem}.{}", format.extension())
+        } else {
+            format!("{stem} ({}).{}", attempt + 1, format.extension())
+        };
+        let candidate = parent.join(name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(candidate),
+            Err(_) => return Some(suggested),
+        }
+    }
+    Some(suggested)
+}
+
+/// 用户还没自己选过保存位置时，按当前输入重算默认值。
+///
+/// 手动选择的路径保持不动；输入清空时默认值也随之清空。
+fn prefill_destination(draft: &mut Draft) {
+    if draft.destination.is_some() && !draft.prefilled {
+        return;
+    }
+    draft.destination = unique_destination(&draft.inputs, draft.format);
+    draft.prefilled = draft.destination.is_some();
+}
+
 fn volume_directory(destination: &Path) -> Result<PathBuf, String> {
     let parent = destination
         .parent()
@@ -855,9 +1439,18 @@ fn execute(
     if cancel.load(Ordering::SeqCst) {
         return Err(JobError::Cancelled);
     }
-    let tool = tool_paths().map_err(JobError::Failed)?;
+
+    // ZIP 分卷走原生切分，不经过 7z：7z 的 `-tzip -v` 生成数字卷而非 NewZip
+    // 的 `.zip.001` 读取路径；传统布局由 `create_zip_classic` 原生生成。
+    if plan.format == Format::Zip && plan.split_mib.is_some() {
+        if plan.classic_split {
+            return execute_zip_classic_split(plan, tx, cancel, ctx);
+        }
+        return execute_zip_split(plan, tx, cancel, ctx);
+    }
 
     send_stage(tx, ctx, "正在检查输入…")?;
+    let tool = tool_paths().map_err(JobError::Failed)?;
     for input in &plan.inputs {
         validate_tree(input, cancel)?;
     }
@@ -898,7 +1491,7 @@ fn execute(
         if cancel.load(Ordering::SeqCst) {
             return Err(JobError::Cancelled);
         }
-        let args = add_args(plan, &base, names);
+        let (args, stdin) = add_args(plan, &base, names);
         let stage = format!("正在压缩（{}/{}）…", index + 1, total);
         let log = workspace.path().join(format!("7z-add-{index}.log"));
         run_tool(
@@ -908,6 +1501,8 @@ fn execute(
                 cwd: cwd.as_path(),
                 log: log.as_path(),
                 stage: stage.as_str(),
+                password: stdin,
+                confirm_password: true,
             },
             cancel,
             tx,
@@ -916,21 +1511,25 @@ fn execute(
     }
 
     let (test_target, volumes) = locate_output(plan, &base)?;
-    send_stage(tx, ctx, "正在自测压缩包…")?;
-    let test_args = test_args(&test_target);
-    let test_log = workspace.path().join("7z-test.log");
-    run_tool(
-        &CommandSpec {
-            exe: tool.exe.as_path(),
-            args: test_args.as_slice(),
-            cwd: workspace.path(),
-            log: test_log.as_path(),
-            stage: "正在自测压缩包…",
-        },
-        cancel,
-        tx,
-        ctx,
-    )?;
+    if plan.verify {
+        send_stage(tx, ctx, "正在自测压缩包…")?;
+        let (test_args, test_stdin) = test_args(&test_target, plan.password.as_ref());
+        let test_log = workspace.path().join("7z-test.log");
+        run_tool(
+            &CommandSpec {
+                exe: tool.exe.as_path(),
+                args: test_args.as_slice(),
+                cwd: workspace.path(),
+                log: test_log.as_path(),
+                stage: "正在自测压缩包…",
+                password: test_stdin,
+                confirm_password: false,
+            },
+            cancel,
+            tx,
+            ctx,
+        )?;
+    }
 
     if cancel.load(Ordering::SeqCst) {
         return Err(JobError::Cancelled);
@@ -975,10 +1574,16 @@ fn execute(
             .ok_or_else(|| JobError::Failed("没有生成分卷文件".to_owned()))?;
         let visible = user_path(&first);
         let message = format!(
-            "已创建分卷 7Z：{}（共 {} 卷，位于 {}）",
+            "已创建分卷 {}：{}（共 {} 卷，位于 {}{}）",
+            plan.format.label(),
             visible.display(),
             volumes.len(),
-            user_path(dir).display()
+            user_path(dir).display(),
+            if plan.verify {
+                "，校验通过"
+            } else {
+                "，已跳过压缩后校验"
+            }
         );
         return Ok((message, Some(visible)));
     }
@@ -1005,9 +1610,14 @@ fn execute(
         "文件"
     };
     let message = format!(
-        "已创建 {} {noun}：{}",
+        "已创建 {} {noun}：{}{}",
         plan.format.label(),
-        visible.display()
+        visible.display(),
+        if plan.verify {
+            "，校验通过"
+        } else {
+            "，已跳过压缩后校验"
+        }
     );
     Ok((message, auto_open))
 }
@@ -1029,14 +1639,22 @@ fn group_inputs(inputs: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<OsString>)>, Job
     Ok(groups.into_iter().collect())
 }
 
-fn add_args(plan: &Plan, output: &Path, names: &[OsString]) -> Vec<OsString> {
+/// 构造一次 `a` 调用的参数与 stdin 密码。
+///
+/// 带密码时命令行只出现裸开关 `-p`（绝不含值），7z 会从 stdin 读取提示；
+/// `Option` 里的 `&str` 是同一密码，由 `run_tool` 按确认标志写一行或两行。
+fn add_args<'a>(
+    plan: &'a Plan,
+    output: &Path,
+    names: &[OsString],
+) -> (Vec<OsString>, Option<&'a str>) {
     let mut args = vec![
         OsString::from("a"),
         OsString::from(format!("-t{}", plan.format.switch())),
         // 固定 UTF-8 诊断输出，并关闭进度输出，避免管道/日志被刷屏。
         OsString::from("-sccUTF-8"),
         OsString::from("-bd"),
-        // stdin 为空，明确回答所有临时目录内的确认，绝不触碰最终目标。
+        // stdin 驱动所有确认（含密码提示），绝不触碰最终目标。
         OsString::from("-y"),
     ];
     if let Some(level) = plan.format.compression_level(plan.level) {
@@ -1052,24 +1670,38 @@ fn add_args(plan: &Plan, output: &Path, names: &[OsString]) -> Vec<OsString> {
     if let Some(mib) = plan.split_mib {
         args.push(OsString::from(format!("-v{mib}m")));
     }
+    let password = plan.password.as_ref().map(|spec| {
+        // 裸 `-p`：7z 提示输入密码，值只经 stdin 传递。
+        args.push(OsString::from("-p"));
+        if spec.encrypt_names {
+            args.push(OsString::from("-mhe=on"));
+        }
+        spec.secret.expose()
+    });
     // 关闭通配符；-- 之后的项目一律按文件名处理，避免以 - 开头的名称被当成开关。
     args.push(OsString::from("-spd"));
     args.push(OsString::from("--"));
     args.push(output.as_os_str().to_owned());
     args.extend(names.iter().cloned());
-    args
+    (args, password)
 }
 
-fn test_args(archive: &Path) -> Vec<OsString> {
-    vec![
+/// 构造自测 `t` 调用的参数与 stdin 密码；密码只经 stdin 传递，不附带 `-p`。
+fn test_args<'a>(
+    archive: &Path,
+    password: Option<&'a PasswordSpec>,
+) -> (Vec<OsString>, Option<&'a str>) {
+    let mut args = vec![
         OsString::from("t"),
         OsString::from("-sccUTF-8"),
         OsString::from("-bd"),
         OsString::from("-y"),
-        OsString::from("-spd"),
-        OsString::from("--"),
-        archive.as_os_str().to_owned(),
-    ]
+    ];
+    let stdin_password = password.map(|spec| spec.secret.expose());
+    args.push(OsString::from("-spd"));
+    args.push(OsString::from("--"));
+    args.push(archive.as_os_str().to_owned());
+    (args, stdin_password)
 }
 
 struct CommandSpec<'a> {
@@ -1078,6 +1710,10 @@ struct CommandSpec<'a> {
     cwd: &'a Path,
     log: &'a Path,
     stage: &'a str,
+    /// 需要写入 stdin 的密码明文；None 表示 stdin 为 null。
+    password: Option<&'a str>,
+    /// true 时写两行相同密码（创建提示输入 + 确认），false 时写一行（自测）。
+    confirm_password: bool,
 }
 
 fn run_tool(
@@ -1095,10 +1731,15 @@ fn run_tool(
         JobError::Failed(format!("无法创建 7z 日志 {}：{error}", spec.log.display()))
     })?;
     let mut command = Command::new(spec.exe);
+    let stdin = if spec.password.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     command
         .args(spec.args)
         .current_dir(spec.cwd)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_file));
     configure_no_window(&mut command);
@@ -1106,6 +1747,30 @@ fn run_tool(
     let mut child = command
         .spawn()
         .map_err(|error| JobError::Failed(format!("无法启动 7z.exe：{error}")))?;
+
+    // 密码只写进子进程的 stdin 管道：不落命令行、不落日志、不落文件。
+    // 写完后立即关闭管道，7z 读不到第二行时会自行退出，绝不挂起等待终端。
+    if let Some(secret) = spec.password {
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| JobError::Failed("无法打开通往 7z 的密码管道".to_owned()))?;
+        let write = (|| -> io::Result<()> {
+            pipe.write_all(secret.as_bytes())?;
+            pipe.write_all(b"\n")?;
+            if spec.confirm_password {
+                pipe.write_all(secret.as_bytes())?;
+                pipe.write_all(b"\n")?;
+            }
+            pipe.flush()
+        })();
+        drop(pipe);
+        if let Err(error) = write {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(JobError::Failed(format!("向 7z 写入密码失败：{error}")));
+        }
+    }
 
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -1141,6 +1806,178 @@ fn send_stage(tx: &Sender<Event>, ctx: &egui::Context, stage: &str) -> Result<()
         .map_err(|_| JobError::Cancelled)?;
     ctx.request_repaint();
     Ok(())
+}
+
+/// ZIP 数字分卷的原生执行：调用 `newzip::create_zip_split`，全程不经过 7z。
+///
+/// 密码只在本进程内传给创建引擎，绝不写入命令行、日志或文件。卷先写临时名，
+/// 复核通过后以不覆盖方式落位（与 `newzip::split` 模块的边界一致）；取消或
+/// 失败时由库层清理临时卷，已放置的正式卷保留并在错误里写明位置。
+fn execute_zip_split(
+    plan: &Plan,
+    tx: &Sender<Event>,
+    cancel: &AtomicBool,
+    ctx: &egui::Context,
+) -> Result<(String, Option<PathBuf>), JobError> {
+    if let Some(spec) = &plan.password {
+        // ZIP 分卷已由草稿层校验；encrypt_names 在 prepare 中已被强制为 false，
+        // 这里只把秘密经内存传给原生库，绝不写入日志或命令行。
+        let _ = spec;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    send_stage(tx, ctx, "正在压缩并切分 ZIP 分卷…")?;
+    let mib = plan
+        .split_mib
+        .ok_or_else(|| JobError::Failed("缺少分卷大小".to_owned()))?;
+    // 回调在压缩线程池与切卷线程上并发触发，因此状态放 Mutex 后必须保持
+    // Sync；Sender 本身不是 Sync，也一并包起来。
+    let throttle = std::sync::Mutex::new((std::time::Instant::now(), String::new()));
+    let forward = std::sync::Mutex::new(tx.clone());
+    let progress = {
+        let ctx = ctx.clone();
+        move |done: usize, total: usize, bytes: u64| {
+            let label = format!("已写入 {done}/{total} · {} MiB", bytes / (1024 * 1024));
+            let allow = {
+                let Ok(mut guard) = throttle.lock() else {
+                    return;
+                };
+                if guard.1 == label || (done < total && guard.0.elapsed() < POLL_INTERVAL) {
+                    false
+                } else {
+                    guard.0 = std::time::Instant::now();
+                    guard.1 = label.clone();
+                    true
+                }
+            };
+            if allow && let Ok(sender) = forward.lock() {
+                let _ = sender.send(Event::Stage(label));
+            }
+            ctx.request_repaint();
+        }
+    };
+    let report = newzip::create_zip_split_with_options(
+        &plan.destination,
+        &plan.inputs,
+        plan.password.as_ref().map(|spec| spec.secret.expose()),
+        mib * 1024 * 1024,
+        &progress,
+        cancel,
+        newzip::ZipOptions {
+            compression_level: plan.level.zip_level(),
+        },
+    )
+    .map_err(|error| JobError::Failed(format!("{error:#}")))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    let verify_note = verify_zip_volume_group(plan, &report.first_volume, tx, ctx)?;
+    let visible = user_path(&report.first_volume);
+    let message = format!(
+        "已创建分卷 ZIP：{}（共 {} 卷，合计 {} 字节{}）",
+        visible.display(),
+        report.volume_count,
+        report.total_bytes,
+        verify_note
+    );
+    Ok((message, Some(visible)))
+}
+
+/// 原生 ZIP 分卷的压缩后校验：从首卷读取整组卷并交给 `newzip::test` 复核。
+///
+/// 数字分卷以 `<名称>.zip.001` 为首卷（`other` 流式合并路径）；传统分卷以
+/// `<名称>.zip` 为首卷（`seven` 跨卷路径）。`plan.destination` 指向尚未实际
+/// 生成的 `<名称>.zip`，不能直接校验。校验只读，不改动任何卷；失败时保留已
+/// 放置的卷并在错误中说明，由用户决定是否删除重做。`plan.verify` 为 `false`
+/// 时明确跳过，并在完成信息里注明。
+fn verify_zip_volume_group(
+    plan: &Plan,
+    first_volume: &Path,
+    tx: &Sender<Event>,
+    ctx: &egui::Context,
+) -> Result<String, JobError> {
+    if !plan.verify {
+        return Ok("，已跳过压缩后校验".to_owned());
+    }
+    send_stage(tx, ctx, "正在校验分卷 ZIP…")?;
+    let password = plan.password.as_ref().map(|spec| spec.secret.expose());
+    newzip::test_with_password(first_volume, password).map_err(|error| {
+        JobError::Failed(format!(
+            "压缩后校验失败，已放置的分卷保留在 {} 供排查：{error:#}",
+            user_path(first_volume).display()
+        ))
+    })?;
+    Ok("，校验通过".to_owned())
+}
+
+/// ZIP 传统分卷的原生执行：调用 `newzip::create_zip_classic`，全程不经过 7z。
+///
+/// 布局为 `<名称>.z01 … <名称>.zip`（WinRAR/Bandizip 传统布局），卷直接落在
+/// 目标所在目录；密码与校验边界沿用库层的独立卷组校验。取消或失败时库层
+/// 清理临时卷，已放置的正式卷保留并在错误里写明位置。
+fn execute_zip_classic_split(
+    plan: &Plan,
+    tx: &Sender<Event>,
+    cancel: &AtomicBool,
+    ctx: &egui::Context,
+) -> Result<(String, Option<PathBuf>), JobError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    send_stage(tx, ctx, "正在压缩并切分 ZIP 传统分卷…")?;
+    let mib = plan
+        .split_mib
+        .ok_or_else(|| JobError::Failed("缺少分卷大小".to_owned()))?;
+    let throttle = std::sync::Mutex::new((std::time::Instant::now(), String::new()));
+    let forward = std::sync::Mutex::new(tx.clone());
+    let progress = {
+        let ctx = ctx.clone();
+        move |done: usize, total: usize, bytes: u64| {
+            let label = format!("已写入 {done}/{total} · {} MiB", bytes / (1024 * 1024));
+            let allow = {
+                let Ok(mut guard) = throttle.lock() else {
+                    return;
+                };
+                if guard.1 == label || (done < total && guard.0.elapsed() < POLL_INTERVAL) {
+                    false
+                } else {
+                    guard.0 = std::time::Instant::now();
+                    guard.1 = label.clone();
+                    true
+                }
+            };
+            if allow && let Ok(sender) = forward.lock() {
+                let _ = sender.send(Event::Stage(label));
+            }
+            ctx.request_repaint();
+        }
+    };
+    let report = newzip::create_zip_classic_with_options(
+        &plan.destination,
+        &plan.inputs,
+        plan.password.as_ref().map(|spec| spec.secret.expose()),
+        mib * 1024 * 1024,
+        &progress,
+        cancel,
+        newzip::ZipOptions {
+            compression_level: plan.level.zip_level(),
+        },
+    )
+    .map_err(|error| JobError::Failed(format!("{error:#}")))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(JobError::Cancelled);
+    }
+    let verify_note = verify_zip_volume_group(plan, &report.zip_volume, tx, ctx)?;
+    let visible = user_path(report.volumes.first().unwrap_or(&report.zip_volume));
+    let message = format!(
+        "已创建传统分卷 ZIP：{}（共 {} 卷，合计 {} 字节{}）",
+        visible.display(),
+        report.volume_count,
+        report.total_bytes,
+        verify_note
+    );
+    Ok((message, Some(visible)))
 }
 
 fn read_log(path: &Path) -> Option<String> {
@@ -1304,58 +2141,25 @@ fn render_editor(ctx: &egui::Context, draft: &mut Draft) -> DraftAction {
             "ZIP / 7Z / TAR / GZIP / BZIP2 / XZ · 调用同目录 7z.exe",
         );
 
+        // 执行前明确写出实际生效的关键参数：真实格式、映射后的 -mx 等级、固实、
+        // 分卷、校验与是否加密。低频选项仍折叠在「更多选项」下，但这里始终可见。
+        text_row(ui, "当前参数", &draft.param_line(), BLUE);
+        if let Some(text) = draft.limitation() {
+            note(ui, &text);
+        }
+        ui.add_space(8.0);
+
         let body_height = (ctx.content_rect().height() - 300.0).clamp(220.0, 560.0);
         ScrollArea::vertical()
             .max_height(body_height)
             .show(ui, |ui| {
-                section(ui, &format!("输入（{}）", draft.inputs.len()));
-                if draft.inputs.is_empty() {
-                    note(ui, "尚未添加文件或文件夹。");
-                } else {
-                    ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                        let mut remove = None;
-                        for (index, path) in draft.inputs.iter().enumerate() {
-                            if input_row(ui, index, path) {
-                                remove = Some(index);
-                            }
-                        }
-                        if let Some(index) = remove {
-                            draft.inputs.remove(index);
-                        }
-                    });
-                }
-
+                // 输入区交给共享组件：计数、继续添加、滚动列表和逐项移除都在那里，
+                // 这里只在列表真的变了之后重算预填的保存位置。
                 let single = draft.format.single_only();
-                ui.horizontal_wrapped(|ui| {
-                    if secondary(ui, "添加文件…", true).clicked() {
-                        let picked = if single {
-                            rfd::FileDialog::new()
-                                .set_title("选择要压缩的文件")
-                                .pick_file()
-                                .into_iter()
-                                .collect::<Vec<_>>()
-                        } else {
-                            rfd::FileDialog::new()
-                                .set_title("选择要压缩的文件（可多选）")
-                                .pick_files()
-                                .unwrap_or_default()
-                        };
-                        add_inputs(draft, picked);
-                    }
-                    ui.add_enabled_ui(!single, |ui| {
-                        if secondary(ui, "添加文件夹…", true).clicked() {
-                            let picked = rfd::FileDialog::new()
-                                .set_title("选择要压缩的文件夹（可多选）")
-                                .pick_folders()
-                                .unwrap_or_default();
-                            add_inputs(draft, picked);
-                        }
-                    });
-                    if secondary(ui, "清空", !draft.inputs.is_empty()).clicked() {
-                        draft.inputs.clear();
-                        draft.error = None;
-                    }
-                });
+                if crate::input_picker::edit(ui, &mut draft.inputs, single, &mut draft.error) {
+                    // 预填的保存名跟着第一个输入走，列表变了就重算。
+                    prefill_destination(draft);
+                }
                 if single {
                     note(
                         ui,
@@ -1372,11 +2176,21 @@ fn render_editor(ctx: &egui::Context, draft: &mut Draft) -> DraftAction {
                     }
                 });
                 if draft.format != previous {
-                    if let Some(path) = draft.destination.take() {
+                    if draft.prefilled {
+                        // 预填的名字跟着格式换扩展名，并重新避让重名。
+                        draft.destination = None;
+                        prefill_destination(draft);
+                    } else if let Some(path) = draft.destination.take() {
                         draft.destination = Some(with_format_extension(path, draft.format));
                     }
                     if !draft.format.supports_split() {
                         draft.split.clear();
+                    }
+                    if !draft.format.supports_password() && !draft.zip_split_password_allowed() {
+                        // 切到不支持密码的组合时立即丢弃密码输入，不留明文。
+                        draft.password.enabled = false;
+                        draft.password.encrypt_names = false;
+                        draft.password.clear();
                     }
                     draft.error = None;
                 }
@@ -1398,15 +2212,46 @@ fn render_editor(ctx: &egui::Context, draft: &mut Draft) -> DraftAction {
                     note(ui, "TAR 只打包、不压缩，级别不会改变大小。");
                 }
 
-                if draft.format.supports_solid() {
-                    ui.add_space(8.0);
-                    section(ui, "7Z 选项");
-                    ui.checkbox(
-                        &mut draft.solid,
-                        RichText::new("固实压缩（通常更小，但随机读取较慢）")
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut draft.verify,
+                    RichText::new("压缩完成后校验压缩包（推荐）")
+                        .size(12.5)
+                        .color(NAVY),
+                );
+                if !draft.verify {
+                    note(ui, "已按本次选择跳过压缩后校验；该偏好来自设置中心的默认值。");
+                }
+
+                // 低频选项（分卷、固实、密码）折叠到「更多选项」；默认值本身用到
+                // 分卷或密码时自动展开，避免藏起用户已经生效的设置。
+                let foldable = draft.format.supports_split() || draft.format.supports_solid();
+                if foldable {
+                    ui.add_space(4.0);
+                    let mut open = draft.shows_more();
+                    if ui
+                        .checkbox(
+                            &mut open,
+                            RichText::new(if draft.shows_more() {
+                                "收起更多选项（分卷 / 固实 / 密码）"
+                            } else {
+                                "更多选项（分卷 / 固实 / 密码）"
+                            })
                             .size(12.5)
-                            .color(NAVY),
-                    );
+                            .color(BLUE),
+                        )
+                        .changed()
+                    {
+                        // 折叠只影响显示，绝不清空已经填写的分卷或密码；
+                        // 已生效的分卷/加密仍会写在上面的「当前参数」里。
+                        draft.more = open;
+                    }
+                }
+                let show_more = draft.shows_more();
+
+                if show_more && draft.format.supports_split() {
+                    ui.add_space(8.0);
+                    section(ui, "分卷");
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("分卷大小").size(12.0).color(MUTED));
                         ui.add(
@@ -1416,10 +2261,62 @@ fn render_editor(ctx: &egui::Context, draft: &mut Draft) -> DraftAction {
                         );
                         ui.label(RichText::new("MiB").size(12.0).color(MUTED));
                     });
-                    note(
-                        ui,
-                        "分卷会放入目标父目录中新建的同名专用文件夹，绝不覆盖已有目录。",
+                    match draft.format {
+                        Format::SevenZ => note(
+                            ui,
+                            "分卷会放入目标父目录中新建的同名专用文件夹，绝不覆盖已有目录。",
+                        ),
+                        Format::Zip => {
+                            ui.add_space(4.0);
+                            if ui
+                                .checkbox(
+                                    &mut draft.classic,
+                                    RichText::new("使用传统分卷（.z01 … .zip，兼容 WinRAR 布局）")
+                                        .size(12.5)
+                                        .color(NAVY),
+                                )
+                                .changed()
+                                && draft.classic
+                                && draft
+                                    .split
+                                    .trim()
+                                    .parse::<u64>()
+                                    .is_ok_and(|value| value > MAX_CLASSIC_MIB)
+                            {
+                                draft.error = Some(format!(
+                                    "传统分卷单卷不能超过 {MAX_CLASSIC_MIB} MiB，请改小分卷大小"
+                                ));
+                            }
+                            note(
+                                ui,
+                                if draft.classic {
+                                    "传统分卷由 NewZip 原生写入 <名称>.z01 … <名称>.zip，直接落在目标所在目录；不覆盖已有卷。整包须小于 4 GiB。"
+                                } else {
+                                    "ZIP 分卷由 NewZip 原生写入 <名称>.zip.001 …，直接落在目标所在目录；不覆盖已有卷。"
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+
+                if show_more && draft.format.supports_solid() {
+                    ui.add_space(8.0);
+                    section(ui, "7Z 选项");
+                    ui.checkbox(
+                        &mut draft.solid,
+                        RichText::new("固实压缩（通常更小，但随机读取较慢）")
+                            .size(12.5)
+                            .color(NAVY),
                     );
+                    ui.add_space(4.0);
+                    draft.password.show(ui, true);
+                }
+
+                if show_more && draft.zip_split_password_allowed() {
+                    ui.add_space(8.0);
+                    section(ui, "ZIP 分卷加密");
+                    draft.password.show(ui, false);
                 }
 
                 ui.add_space(8.0);
@@ -1443,20 +2340,54 @@ fn render_editor(ctx: &egui::Context, draft: &mut Draft) -> DraftAction {
                     && let Some(path) = choose_destination(draft)
                 {
                     draft.destination = Some(with_format_extension(path, draft.format));
+                    draft.prefilled = false;
                     draft.error = None;
+                }
+                if draft.prefilled {
+                    note(ui, "已按第一个输入预填保存位置，可另行选择。");
                 }
 
                 if let Some(path) = &draft.destination
-                    && let Ok(dir) = volume_directory(path)
                     && draft.format.supports_split()
+                    && !draft.split.trim().is_empty()
                 {
-                    note(
-                        ui,
-                        &format!("分卷将放入新文件夹：{}", dir.display()),
-                    );
+                    match draft.format {
+                        Format::SevenZ => {
+                            if let Ok(dir) = volume_directory(path) {
+                                note(ui, &format!("分卷将放入新文件夹：{}", dir.display()));
+                            }
+                        }
+                        Format::Zip => {
+                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                let dir = path.parent().unwrap_or(std::path::Path::new("."));
+                                if draft.classic {
+                                    note(
+                                        ui,
+                                        &format!(
+                                            "传统分卷将直接写入 {}：{stem}.z01 … {stem}.zip",
+                                            dir.display()
+                                        ),
+                                    );
+                                } else {
+                                    note(
+                                        ui,
+                                        &format!(
+                                            "分卷将直接写入 {}：{stem}.zip.001 起",
+                                            dir.display()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
 
-                if let Err(reason) = &tools {
+                let native_zip_split =
+                    draft.format == Format::Zip && draft.zip_split_password_allowed();
+                if let Err(reason) = &tools
+                    && !native_zip_split
+                {
                     ui.add_space(6.0);
                     Frame::new()
                         .fill(WARN_BG)
@@ -1488,7 +2419,7 @@ fn render_editor(ctx: &egui::Context, draft: &mut Draft) -> DraftAction {
                 ui.add_space(8.0);
                 note(
                     ui,
-                    "此对话框不设置密码；需要加密 ZIP 时请使用主界面的「新建 ZIP」功能。",
+                    "7Z 与 ZIP 分卷支持可选 AES-256 密码；密码只经内存或 stdin 传递，不写入命令行、日志或文件。需要加密不分卷 ZIP 时请使用主界面的「新建 ZIP」功能。",
                 );
                 note(
                     ui,
@@ -1508,7 +2439,11 @@ fn render_editor(ctx: &egui::Context, draft: &mut Draft) -> DraftAction {
                 action = DraftAction::Close;
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if primary(ui, "开始压缩", tools.is_ok()).clicked() {
+                // ZIP 分卷走原生切分，不依赖随包 7z；其余路径仍要求引擎就位。
+                let native_zip_split =
+                    draft.format == Format::Zip && draft.zip_split_password_allowed();
+                let enabled = tools.is_ok() || native_zip_split;
+                if primary(ui, "开始压缩", enabled).clicked() {
                     match draft.prepare() {
                         Ok(plan) => action = DraftAction::Start(plan),
                         Err(error) => draft.error = Some(error),
@@ -1534,11 +2469,12 @@ fn add_inputs(draft: &mut Draft, picked: Vec<PathBuf>) {
             }
         }
     }
+    prefill_destination(draft);
     draft.error = None;
 }
 
 fn choose_destination(draft: &Draft) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new()
+    let mut dialog = crate::file_dialog()
         .add_filter(draft.format.filter_name(), &[draft.format.extension()])
         .set_title("选择目标压缩包");
     if let Some(suggested) = draft
@@ -1557,60 +2493,6 @@ fn choose_destination(draft: &Draft) -> Option<PathBuf> {
         }
     }
     dialog.save_file()
-}
-
-fn input_row(ui: &mut egui::Ui, index: usize, path: &Path) -> bool {
-    let mut remove = false;
-    Frame::new()
-        .fill(PALE)
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            let width = ui.available_width();
-            ui.set_width(width);
-            ui.horizontal(|ui| {
-                let (badge, color) = if path.is_dir() {
-                    ("文件夹", TEAL)
-                } else {
-                    ("文件", BLUE)
-                };
-                ui.label(
-                    RichText::new(format!("{}.", index + 1))
-                        .size(11.0)
-                        .color(MUTED),
-                );
-                ui.label(RichText::new(badge).size(11.0).color(color));
-                if let Some(name) = path.file_name() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(name.to_string_lossy().into_owned())
-                                .size(12.5)
-                                .color(NAVY),
-                        )
-                        .truncate(),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("移除").clicked() {
-                        remove = true;
-                    }
-                    if let Some(parent) = path
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                    {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(parent.display().to_string())
-                                    .size(11.0)
-                                    .color(MUTED),
-                            )
-                            .truncate(),
-                        );
-                    }
-                });
-            });
-        });
-    remove
 }
 
 fn modal<R>(
@@ -1705,6 +2587,20 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
+    /// 设置中心恢复默认后的新安装默认（plan.md 第 3 节）：
+    /// 默认压缩格式 ZIP、压缩等级标准（5）、7Z 固实开、不分卷、压缩后校验开。
+    fn pack_options() -> crate::options::Options {
+        crate::options::Options {
+            format: 0,
+            compression_level: 5,
+            solid: true,
+            classic_split: false,
+            verify_after: true,
+            split_mib: 0,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn idle_extra_is_inactive_until_advanced() {
         let mut extra = Extra::default();
@@ -1712,10 +2608,364 @@ mod tests {
         assert!(!extra.open);
         assert!(!extra.prompt.active());
 
-        extra.advanced();
+        extra.advanced(&pack_options());
         assert!(extra.active(), "打开草稿后必须阻塞主界面");
         assert!(extra.open);
         assert!(extra.draft.solid, "7Z 固实选项默认开启");
+    }
+
+    /// 未指明格式的压缩入口：按全局默认建草稿，并用现有 add_inputs 预填输入，
+    /// 默认参数（等级/分卷/校验）与设置一致；显式命令仍然固定格式。
+    #[test]
+    fn advanced_with_prefills_inputs_and_keeps_global_defaults() {
+        let temp = scratch();
+        let input = temp.path().join("报表.xlsx");
+        std::fs::write(&input, b"newzip").unwrap();
+        let folder = temp.path().join("照片");
+        std::fs::create_dir(&folder).unwrap();
+
+        let options = crate::options::Options {
+            format: 1,
+            compression_level: 9,
+            split_mib: 64,
+            verify_after: true,
+            ..pack_options()
+        };
+        let mut extra = Extra::default();
+        extra.advanced_with(vec![input.clone(), folder.clone()], &options);
+        assert!(extra.open);
+        assert_eq!(extra.draft.format, Format::SevenZ, "格式取全局默认值");
+        assert_eq!(extra.draft.level, Level::Maximum);
+        assert_eq!(extra.draft.split, "64");
+        assert!(extra.draft.verify);
+        assert_eq!(
+            extra.draft.inputs,
+            vec![input.clone(), folder.clone()],
+            "本批输入必须预填进草稿"
+        );
+        assert_eq!(
+            extra.draft.destination,
+            Some(temp.path().join("报表.7z")),
+            "保存位置按第一个输入自动预填"
+        );
+        assert!(extra.draft.shows_more(), "已生效的分卷必须自动展开更多选项");
+
+        // 单文件格式只保留首个项目，避免静默忽略多余输入。
+        let mut extra = Extra::default();
+        let second = temp.path().join("另一个.xlsx");
+        std::fs::write(&second, b"newzip").unwrap();
+        let options = crate::options::Options {
+            format: 3,
+            ..pack_options()
+        };
+        extra.open_format_with(3, vec![input.clone(), second], &options);
+        assert_eq!(extra.draft.format, Format::Gzip);
+        assert_eq!(extra.draft.inputs, vec![input], "GZIP 只留首个文件");
+        assert!(
+            extra
+                .draft
+                .destination
+                .as_deref()
+                .is_some_and(|path| path.extension().is_some_and(|ext| ext == "gz")),
+            "保存位置应使用实际格式扩展名"
+        );
+
+        // 显式命令与「其他格式压缩…」都不受输入缺失影响（无输入时留空待用户添加）。
+        let mut extra = Extra::default();
+        extra.advanced(&options);
+        assert!(extra.draft.inputs.is_empty());
+        assert!(extra.draft.destination.is_none());
+    }
+
+    /// 拖入或命令行带来的一批输入只交给可编辑的高级压缩草稿；接受后按新输入
+    /// 预填保存位置，用户自己选过的路径不受影响。
+    #[test]
+    fn pack_inputs_reach_only_an_editable_draft() {
+        let temp = scratch();
+        let input = temp.path().join("报表.xlsx");
+        std::fs::write(&input, b"newzip").unwrap();
+
+        let mut extra = Extra::default();
+        assert!(!extra.accepts_pack_drop(), "没有草稿时不得接收输入");
+        assert!(
+            !extra.append_pack_inputs(vec![input.clone()]),
+            "没有草稿时不得改动输入"
+        );
+        assert!(extra.draft.inputs.is_empty());
+
+        extra.advanced(&pack_options());
+        assert!(extra.accepts_pack_drop(), "草稿打开且可编辑");
+        assert!(extra.append_pack_inputs(vec![input.clone()]));
+        assert_eq!(extra.draft.inputs, vec![input.clone()]);
+        assert_eq!(
+            extra.draft.destination,
+            Some(temp.path().join("报表.zip")),
+            "新输入必须预填保存位置"
+        );
+
+        // 手动选过保存位置后，新输入不再改动它。
+        let manual = temp.path().join("我的名字.zip");
+        let another = temp.path().join("另一个.xlsx");
+        std::fs::write(&another, b"newzip").unwrap();
+        extra.draft.destination = Some(manual.clone());
+        extra.draft.prefilled = false;
+        extra.append_pack_inputs(vec![another]);
+        assert_eq!(extra.draft.destination, Some(manual));
+    }
+
+    /// 默认参数判定：只有 ZIP + 标准等级 + 不分卷 + 不校验才走主界面 ZIP 面板。
+    #[test]
+    fn plain_zip_defaults_only_for_zip_standard_without_split_or_verify() {
+        let plain = crate::options::Options {
+            verify_after: false,
+            ..pack_options()
+        };
+        assert!(uses_plain_zip_defaults(&plain));
+        // 4..=6 都映射到标准档，仍算「标准等级」。
+        for level in [4, 5, 6] {
+            let options = crate::options::Options {
+                compression_level: level,
+                ..plain.clone()
+            };
+            assert!(uses_plain_zip_defaults(&options), "等级 {level} 属于标准档");
+        }
+        for level in [0, 3, 7, 9] {
+            let options = crate::options::Options {
+                compression_level: level,
+                ..plain.clone()
+            };
+            assert!(
+                !uses_plain_zip_defaults(&options),
+                "等级 {level} 不是标准档"
+            );
+        }
+        assert!(
+            !uses_plain_zip_defaults(&pack_options()),
+            "压缩后校验默认打开时不能走主界面 ZIP 面板"
+        );
+        assert!(!uses_plain_zip_defaults(&crate::options::Options {
+            format: 1,
+            ..plain.clone()
+        }));
+        assert!(!uses_plain_zip_defaults(&crate::options::Options {
+            format: 3,
+            ..plain.clone()
+        }));
+        assert!(!uses_plain_zip_defaults(&crate::options::Options {
+            split_mib: 8,
+            ..plain.clone()
+        }));
+        assert!(!uses_plain_zip_defaults(&crate::options::Options {
+            classic_split: true,
+            ..plain
+        }));
+    }
+
+    /// 关键参数摘要必须写明真实格式与实际 -mx 等级，且绝不包含密码。
+    #[test]
+    fn param_line_names_the_actual_format_and_limits() {
+        let mut draft = Draft {
+            format: Format::SevenZ,
+            level: Level::Maximum,
+            solid: true,
+            split: "16".to_owned(),
+            verify: true,
+            password: PasswordDraft {
+                enabled: true,
+                encrypt_names: false,
+                ..PasswordDraft::default()
+            },
+            ..Draft::default()
+        };
+        let line = draft.param_line();
+        assert!(line.contains("7Z"), "{line}");
+        assert!(line.contains("-mx=9"), "{line}");
+        assert!(line.contains("固实"), "{line}");
+        assert!(line.contains("分卷 16 MiB"), "{line}");
+        assert!(line.contains("校验"), "{line}");
+        assert!(line.contains("加密"), "{line}");
+        assert!(!line.contains("密码"), "摘要只说明加密状态：{line}");
+
+        // TAR 没有等级：摘要写明只打包，并给出格式限制。
+        draft.format = Format::Tar;
+        draft.split.clear();
+        draft.password.enabled = false;
+        let line = draft.param_line();
+        assert!(line.contains("TAR"), "{line}");
+        assert!(line.contains("仅打包"), "{line}");
+        assert!(
+            draft
+                .limitation()
+                .is_some_and(|text| text.contains("不压缩")),
+            "TAR 必须说明不压缩"
+        );
+
+        // GZIP 只允许单文件；ZIP 说明密码边界。
+        draft.format = Format::Gzip;
+        assert!(
+            draft
+                .limitation()
+                .is_some_and(|text| text.contains("单个文件")),
+            "GZIP 必须说明只能单文件"
+        );
+        draft.format = Format::Zip;
+        assert!(
+            draft
+                .limitation()
+                .is_some_and(|text| text.contains("新建 ZIP")),
+            "ZIP 必须引导到主界面密码功能"
+        );
+        // 默认折叠更多选项：未用分卷/密码时不展开。
+        assert!(!Draft::default().shows_more());
+    }
+
+    // 设置中心默认值：菜单「其他格式压缩…」与显式命令（open_format）共用
+    // 同一份 Options 草稿，格式、等级、固实、分卷与校验全部对齐。
+    #[test]
+    fn defaults_follow_options_and_explicit_commands() {
+        let options = crate::options::Options {
+            format: 1,
+            compression_level: 9,
+            split_mib: 128,
+            ..pack_options()
+        };
+        let mut extra = Extra::default();
+        extra.advanced(&options);
+        assert!(extra.open);
+        assert_eq!(
+            extra.draft.format,
+            Format::SevenZ,
+            "默认格式来自 options.format"
+        );
+        assert_eq!(extra.draft.level, Level::Maximum, "等级映射到三档");
+        assert!(extra.draft.solid, "固实默认值跟随设置");
+        assert_eq!(extra.draft.split, "128", "分卷大小预填为 MiB 文本");
+        assert!(!extra.draft.classic, "传统分卷默认关闭");
+        assert!(extra.draft.verify, "压缩后校验默认开启");
+
+        // split_mib=0 表示不分卷：分卷框保持留空。
+        let mut extra = Extra::default();
+        let no_split = crate::options::Options {
+            split_mib: 0,
+            ..options.clone()
+        };
+        extra.advanced(&no_split);
+        assert!(extra.draft.split.is_empty(), "0 = 不分卷");
+
+        // 显式命令（如「新建 TAR」）：格式固定，其余参数仍取设置中心默认值。
+        let mut extra = Extra::default();
+        extra.open_format(2, &options);
+        assert!(extra.open);
+        assert_eq!(extra.draft.format, Format::Tar, "显式命令固定格式");
+        assert_eq!(extra.draft.level, Level::Maximum, "等级仍来自设置");
+        assert!(extra.draft.solid);
+        assert!(extra.draft.verify);
+
+        // 显式命令：GZIP 单文件；分卷文本保留（TAR/GZIP 不显示分卷区，
+        // 准备计划时按格式忽略），不影响其它默认值。
+        let mut extra = Extra::default();
+        extra.open_format(3, &options);
+        assert_eq!(extra.draft.format, Format::Gzip);
+
+        // 未认识的格式编码回退 ZIP。
+        let mut extra = Extra::default();
+        extra.open_format(255, &options);
+        assert_eq!(extra.draft.format, Format::Zip, "未认识编码回退 ZIP");
+    }
+
+    // 打开中的草稿不被覆盖：设置改动只影响下一次新建，不重开、不重置输入。
+    #[test]
+    fn open_requests_do_not_replace_a_live_draft() {
+        let options = pack_options();
+        let mut extra = Extra::default();
+        extra.advanced(&options);
+        extra
+            .draft
+            .inputs
+            .push(PathBuf::from("C:/用户已选/报表.xlsx"));
+
+        extra.advanced(&options);
+        assert_eq!(
+            extra.draft.inputs,
+            vec![PathBuf::from("C:/用户已选/报表.xlsx")],
+            "再次打开不得清空已填写的输入"
+        );
+        extra.open_format(2, &options);
+        assert_eq!(extra.draft.format, Format::Zip, "草稿仍是最初预填的格式");
+    }
+
+    // 连续两个任务：第一个临时改值（或不打开新草稿），第二个仍采用全局默认值。
+    #[test]
+    fn settings_changes_never_touch_an_open_draft_or_a_finished_task() {
+        let options = pack_options();
+        let mut extra = Extra::default();
+        extra.advanced(&options);
+        extra.draft.format = Format::Tar;
+        extra.draft.level = Level::Fast;
+        extra.draft.solid = false;
+        extra.draft.verify = false;
+
+        // 设置改了（默认格式改 7Z、等级改最大），打开中的草稿纹丝不动。
+        let later = crate::options::Options {
+            format: 1,
+            compression_level: 9,
+            ..options
+        };
+        extra.advanced(&later);
+        assert_eq!(extra.draft.format, Format::Tar);
+        assert_eq!(extra.draft.level, Level::Fast);
+        assert!(!extra.draft.solid);
+        assert!(!extra.draft.verify);
+
+        // 关闭草稿后再新建（start/关闭会重置并允许重开），新草稿取最新设置。
+        extra.open = false;
+        extra.draft = Draft::default();
+        extra.advanced(&later);
+        assert_eq!(extra.draft.format, Format::SevenZ, "下一次仍取全局默认格式");
+        assert_eq!(extra.draft.level, Level::Maximum);
+        assert!(extra.draft.solid);
+        assert!(extra.draft.verify);
+    }
+
+    // 压缩等级映射：0–3 快速、4–6 标准、7+ 最大；options.compression_level 是
+    // 数值等级，对话框仍只呈现三档。
+    #[test]
+    fn compression_level_maps_to_three_buckets() {
+        assert_eq!(Level::from_code(0), Level::Fast);
+        assert_eq!(Level::from_code(3), Level::Fast);
+        assert_eq!(Level::from_code(4), Level::Standard);
+        assert_eq!(Level::from_code(6), Level::Standard);
+        assert_eq!(Level::from_code(7), Level::Maximum);
+        assert_eq!(Level::from_code(9), Level::Maximum);
+        assert_eq!(
+            Level::from_code(42),
+            Level::Maximum,
+            "未知高位值按最大档处理"
+        );
+    }
+
+    // 校验开关进入计划并反映在摘要里；默认开，关掉只影响本次。
+    #[test]
+    fn verify_flag_flows_into_plan_and_summary() {
+        let temp = scratch();
+        let input = temp.path().join("数据.txt");
+        std::fs::write(&input, b"newzip").unwrap();
+        let destination = temp.path().join("结果.7z");
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::SevenZ,
+            destination: Some(destination),
+            ..Draft::default()
+        };
+        assert!(draft.verify, "草稿默认开启压缩后校验");
+        let plan = draft.prepare().expect("默认计划");
+        assert!(plan.verify);
+        assert!(plan.summary().contains("校验"), "{}", plan.summary());
+
+        draft.verify = false;
+        let plan = draft.prepare().expect("关闭校验仍可准备");
+        assert!(!plan.verify);
+        assert!(!plan.summary().contains("校验"), "{}", plan.summary());
     }
 
     #[test]
@@ -1742,7 +2992,9 @@ mod tests {
         }
         assert!(Format::SevenZ.supports_solid());
         assert!(Format::SevenZ.supports_split());
-        assert!(!Format::Zip.supports_split());
+        assert!(Format::Zip.supports_split());
+        assert!(!Format::Tar.supports_split());
+        assert!(!Format::Gzip.supports_split());
         assert_eq!(Level::Fast.mx(), 1);
         assert_eq!(Level::Standard.mx(), 5);
         assert_eq!(Level::Maximum.mx(), 9);
@@ -1761,6 +3013,75 @@ mod tests {
         assert_eq!(
             with_format_extension(PathBuf::from("报表"), Format::Gzip),
             PathBuf::from("报表.gz")
+        );
+    }
+
+    #[test]
+    fn adding_inputs_prefills_a_free_destination() {
+        let temp = scratch();
+        let input = temp.path().join("报表.xlsx");
+        std::fs::write(&input, b"newzip").unwrap();
+
+        let mut draft = Draft::default();
+        add_inputs(&mut draft, vec![input.clone()]);
+        let first = temp.path().join("报表.zip");
+        assert_eq!(
+            draft.destination.as_ref(),
+            Some(&first),
+            "应按第一个输入预填"
+        );
+        assert!(draft.prefilled);
+        assert!(!first.exists(), "只挑选名字，不创建文件");
+
+        // 默认名已被占用时自动换序号。
+        std::fs::write(&first, b"old").unwrap();
+        prefill_destination(&mut draft);
+        assert_eq!(draft.destination, Some(temp.path().join("报表 (2).zip")));
+    }
+
+    #[test]
+    fn prefill_never_overrides_a_manual_choice_and_clears_with_inputs() {
+        let temp = scratch();
+        let input = temp.path().join("报告.txt");
+        std::fs::write(&input, b"newzip").unwrap();
+        let manual = temp.path().join("我的名字.zip");
+
+        let mut draft = Draft {
+            inputs: vec![input],
+            destination: Some(manual.clone()),
+            ..Draft::default()
+        };
+        prefill_destination(&mut draft);
+        assert_eq!(draft.destination, Some(manual), "用户选过的位置不能再改");
+        assert!(!draft.prefilled);
+
+        // 预填值跟着输入走：输入清空后预填值也清空。
+        let mut draft = Draft::default();
+        add_inputs(&mut draft, vec![temp.path().join("报告.txt")]);
+        assert!(draft.destination.is_some());
+        draft.inputs.clear();
+        prefill_destination(&mut draft);
+        assert!(draft.destination.is_none());
+        assert!(!draft.prefilled);
+        assert_eq!(
+            draft.prepare().expect_err("没有输入必须拒绝"),
+            "请至少添加一个要压缩的文件或文件夹"
+        );
+    }
+
+    #[test]
+    fn unique_destination_uses_the_selected_format_extension() {
+        let temp = scratch();
+        let input = temp.path().join("相册");
+        std::fs::create_dir(&input).unwrap();
+        assert_eq!(
+            unique_destination(std::slice::from_ref(&input), Format::SevenZ),
+            Some(temp.path().join("相册.7z"))
+        );
+        std::fs::write(temp.path().join("相册.7z"), b"old").unwrap();
+        assert_eq!(
+            unique_destination(&[input], Format::SevenZ),
+            Some(temp.path().join("相册 (2).7z"))
         );
     }
 
@@ -1855,7 +3176,7 @@ mod tests {
     }
 
     #[test]
-    fn split_size_is_validated_and_only_used_for_7z() {
+    fn split_size_is_validated_and_offered_for_zip_and_7z() {
         let mut draft = Draft {
             format: Format::SevenZ,
             split: "10".to_owned(),
@@ -1874,9 +3195,94 @@ mod tests {
         draft.split = (MAX_SPLIT_MIB + 1).to_string();
         assert!(draft.split_mib().is_err());
 
+        // ZIP 现在也支持数字分卷（原生 .zip.001 布局），同样的范围校验适用。
         draft.format = Format::Zip;
         draft.split = "10".to_owned();
+        assert_eq!(draft.split_mib().unwrap(), Some(10));
+        draft.split = "0".to_owned();
+        assert!(draft.split_mib().is_err());
+
+        // ZIP 分卷允许密码；非分卷 ZIP 仍拒绝。
+        draft.split = "10".to_owned();
+        assert!(draft.zip_split_password_allowed());
+        draft.split.clear();
+        assert!(!draft.zip_split_password_allowed());
+        draft.split = "abc".to_owned();
+        assert!(!draft.zip_split_password_allowed());
+
+        // TAR/GZIP 等不支持分卷的格式直接忽略输入框。
+        draft.format = Format::Tar;
+        draft.split = "10".to_owned();
         assert_eq!(draft.split_mib().unwrap(), None);
+    }
+
+    #[test]
+    fn zip_split_plan_uses_destination_directory_not_a_special_folder() {
+        let mut draft = Draft {
+            format: Format::Zip,
+            split: "1".to_owned(),
+            ..Draft::default()
+        };
+        let temp = scratch();
+        let input = temp.path().join("in.bin");
+        std::fs::write(&input, vec![9_u8; 10_000]).unwrap();
+        draft.inputs = vec![input];
+        let destination = temp.path().join("输出.zip");
+        draft.destination = Some(destination.clone());
+        let plan = draft.prepare().expect("ZIP 分卷草稿应可准备");
+        assert_eq!(plan.split_mib, Some(1));
+        assert!(!plan.classic_split, "默认仍是数字分卷");
+        assert!(plan.volume_dir.is_none(), "ZIP 分卷直接写入目标目录");
+        // 同名 .zip 整包存在时仍拒绝。
+        std::fs::write(&destination, b"x").unwrap();
+        assert!(draft.prepare().is_err(), "整包路径已存在必须拒绝");
+    }
+
+    #[test]
+    fn zip_classic_split_flag_bounds_and_plan() {
+        let temp = scratch();
+        let input = temp.path().join("in.bin");
+        std::fs::write(&input, vec![7_u8; 10_000]).unwrap();
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::Zip,
+            split: "1".to_owned(),
+            classic: true,
+            destination: Some(temp.path().join("传统.zip")),
+            ..Draft::default()
+        };
+        let plan = draft.prepare().expect("传统分卷草稿应可准备");
+        assert_eq!(plan.split_mib, Some(1));
+        assert!(plan.classic_split);
+        assert!(plan.volume_dir.is_none(), "传统分卷同样直接写入目标目录");
+        // 传统布局的单卷上限比数字分卷严格：超过 4095 MiB 报错并引导取消勾选。
+        draft.split = (MAX_CLASSIC_MIB + 1).to_string();
+        let error = draft.split_mib().expect_err("传统单卷必须小于 4 GiB");
+        assert!(error.contains("传统分卷"), "{error}");
+        // 关掉传统勾选后同一数字仍可按数字分卷使用。
+        draft.classic = false;
+        assert_eq!(draft.split_mib().unwrap(), Some(MAX_CLASSIC_MIB + 1));
+        // 未填大小则 classic 勾选不生效，保持普通计划。
+        draft.classic = true;
+        draft.split.clear();
+        let plan = draft.prepare().expect("不分卷时传统勾选应忽略");
+        assert!(!plan.classic_split);
+
+        // ZIP 分卷带密码：计划应携带密码，且 encrypt_names 被强制为 false。
+        draft.classic = false;
+        draft.split = "1".to_owned();
+        draft.password.enabled = true;
+        draft.password.encrypt_names = true;
+        draft.password.secret.text = "分卷秘密".to_owned();
+        draft.password.confirm.text = "分卷秘密".to_owned();
+        let plan = draft.prepare().expect("ZIP 数字分卷可带密码");
+        assert_eq!(plan.password.as_ref().unwrap().secret.expose(), "分卷秘密");
+        assert!(
+            !plan.password.as_ref().unwrap().encrypt_names,
+            "ZIP 分卷不支持加密文件名"
+        );
+        assert!(draft.password.secret.text.is_empty());
+        assert!(draft.password.confirm.text.is_empty());
     }
 
     #[test]
@@ -1887,14 +3293,18 @@ mod tests {
             level: Level::Maximum,
             solid: true,
             split_mib: Some(10),
+            classic_split: false,
+            verify: true,
+            password: None,
             destination: PathBuf::from("C:/输出/结果.7z"),
             volume_dir: Some(PathBuf::from("C:/输出/结果")),
         };
-        let args = add_args(
+        let (args, stdin_password) = add_args(
             &plan,
             Path::new("C:/输出/临时/结果.7z"),
             &[OsString::from("a.txt")],
         );
+        assert!(stdin_password.is_none(), "无密码计划不写 stdin");
         let text: Vec<String> = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1911,7 +3321,8 @@ mod tests {
         );
         assert_eq!(text.last().map(String::as_str), Some("a.txt"));
 
-        let test = test_args(Path::new("C:/输出/临时/结果.7z"));
+        let (test, test_stdin) = test_args(Path::new("C:/输出/临时/结果.7z"), None);
+        assert!(test_stdin.is_none(), "无密码自测不写 stdin");
         let test: Vec<String> = test
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2002,6 +3413,321 @@ mod tests {
 
         std::fs::remove_file(temp.path().join(format!("{base}.002"))).unwrap();
         assert!(collect_volumes(temp.path(), base).is_err());
+    }
+
+    #[test]
+    fn secret_string_debug_and_display_never_leak_the_password() {
+        let secret = SecretString::validate("s3cret-确认", "s3cret-确认").expect("合法密码");
+        let debug = format!("{secret:?}");
+        let display = format!("{secret}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(!display.contains("s3cret"), "{display}");
+        assert!(debug.contains("redacted"), "{debug}");
+        assert!(display.contains("redacted"), "{display}");
+        assert_eq!(secret.expose(), "s3cret-确认");
+    }
+
+    #[test]
+    fn plan_debug_redacts_the_password() {
+        let plan = Plan {
+            inputs: Vec::new(),
+            format: Format::SevenZ,
+            level: Level::Standard,
+            solid: true,
+            split_mib: None,
+            classic_split: false,
+            verify: true,
+            password: Some(PasswordSpec {
+                secret: SecretString::validate("pw-value", "pw-value").unwrap(),
+                encrypt_names: true,
+            }),
+            destination: PathBuf::from("C:/输出/结果.7z"),
+            volume_dir: None,
+        };
+        let text = format!("{plan:?}");
+        assert!(!text.contains("pw-value"), "{text}");
+        assert!(text.contains("redacted"), "{text}");
+        // 摘要只说明加密状态，不泄露秘密。
+        let summary = plan.summary();
+        assert!(summary.contains("加密（含文件名）"), "{summary}");
+        assert!(!summary.contains("pw-value"), "{summary}");
+    }
+
+    #[test]
+    fn password_validation_rejects_bad_inputs() {
+        assert!(SecretString::validate("", "").is_err(), "空密码必须拒绝");
+        assert!(
+            SecretString::validate("same", "other").is_err(),
+            "确认不一致必须拒绝"
+        );
+        for bad in ["line\nbreak", "line\rbreak", "nul\0byte"] {
+            let error = SecretString::validate(bad, bad).expect_err("换行与空字节必须拒绝");
+            assert!(
+                error.contains("换行") || error.contains("空字节"),
+                "{error}"
+            );
+        }
+
+        let long = "あ".repeat(MAX_PASSWORD_BYTES / 3 + 1);
+        assert!(
+            SecretString::validate(&long, &long).is_err(),
+            "超过字节上限必须拒绝"
+        );
+        let boundary = "a".repeat(MAX_PASSWORD_BYTES);
+        assert!(SecretString::validate(&boundary, &boundary).is_ok());
+    }
+
+    #[test]
+    fn seeded_sample_passwords_round_trip_and_stay_redacted() {
+        // 简单可复现的伪随机序列（xorshift，非敏感样例）：字节全部避开
+        // 换行与 NUL，保证长度在上限内；校验、暴露、Debug 脱敏必须一致成立。
+        let mut state = 0x2545_F491_u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state % 94) as u8 + 0x21
+        };
+        for length in [1_usize, 7, 64, MAX_PASSWORD_BYTES] {
+            let bytes: Vec<u8> = (0..length).map(|_| next()).collect();
+            let text = String::from_utf8(bytes).expect("样例必须是合法 UTF-8");
+            let secret = SecretString::validate(&text, &text)
+                .unwrap_or_else(|error| panic!("样例 {length} 字节应通过：{error}"));
+            assert_eq!(secret.expose(), text);
+            assert!(
+                !format!("{secret:?}").contains(text.as_str()),
+                "Debug 不得含明文"
+            );
+        }
+    }
+
+    #[test]
+    fn password_flags_use_bare_switch_and_never_carry_the_value() {
+        let plan = Plan {
+            inputs: vec![PathBuf::from("C:/输入/a.txt")],
+            format: Format::SevenZ,
+            level: Level::Standard,
+            solid: true,
+            split_mib: Some(10),
+            classic_split: false,
+            verify: true,
+            password: Some(PasswordSpec {
+                secret: SecretString::validate("管道密码pw", "管道密码pw").unwrap(),
+                encrypt_names: true,
+            }),
+            destination: PathBuf::from("C:/输出/结果.7z"),
+            volume_dir: Some(PathBuf::from("C:/输出/结果")),
+        };
+        let (args, stdin) = add_args(
+            &plan,
+            Path::new("C:/临时/结果.7z"),
+            &[OsString::from("a.txt")],
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(stdin, Some("管道密码pw"), "密码经 stdin 传递");
+        assert!(text.iter().any(|arg| arg == "-p"), "{text:?}");
+        assert!(text.iter().any(|arg| arg == "-mhe=on"), "{text:?}");
+        assert!(text.contains(&"-v10m".to_owned()), "密码必须保留分卷开关");
+        for arg in &text {
+            assert!(!arg.contains("管道密码pw"), "命令行参数不得携带密码：{arg}");
+            assert!(!arg.starts_with("-p") || arg == "-p", "只允许裸 -p：{arg}");
+        }
+
+        let (test, test_stdin) = test_args(Path::new("C:/临时/结果.7z"), plan.password.as_ref());
+        let test: Vec<String> = test
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(test_stdin, Some("管道密码pw"), "自测用 stdin 单行密码");
+        assert!(!test.iter().any(|arg| arg == "-p"), "{test:?}");
+        assert!(
+            !test.iter().any(|arg| arg == "-mhe=on"),
+            "自测不需要 -mhe：{test:?}"
+        );
+        for arg in &test {
+            assert!(!arg.contains("管道密码pw"), "自测命令行不得携带密码：{arg}");
+        }
+
+        // 不带加密文件名时：只有裸 -p，没有 -mhe=on。
+        let plain = Plan {
+            password: Some(PasswordSpec {
+                secret: SecretString::validate("只加密数据", "只加密数据").unwrap(),
+                encrypt_names: false,
+            }),
+            ..plan
+        };
+        let (plain_args, plain_stdin) = add_args(
+            &plain,
+            Path::new("C:/临时/结果.7z"),
+            &[OsString::from("a.txt")],
+        );
+        assert_eq!(plain_stdin, Some("只加密数据"));
+        assert!(!plain_args.is_empty());
+        let plain: Vec<String> = plain_args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(plain.iter().any(|arg| arg == "-p"), "{plain:?}");
+        assert!(
+            !plain.iter().any(|arg| arg == "-mhe=on"),
+            "未勾选加密文件名时不得传 -mhe：{plain:?}"
+        );
+    }
+
+    #[test]
+    fn non_7z_formats_never_receive_password_arguments() {
+        let temp = scratch();
+        std::fs::write(temp.path().join("a.txt"), b"a").unwrap();
+        let mut draft = Draft {
+            inputs: vec![temp.path().join("a.txt")],
+            format: Format::Zip,
+            destination: Some(temp.path().join("out.zip")),
+            ..Draft::default()
+        };
+        // 用户在 ZIP 上勾选密码也必须拒绝执行并清零输入。
+        draft.password.enabled = true;
+        draft.password.encrypt_names = true;
+        draft.password.secret.text = "不该出现".to_owned();
+        draft.password.confirm.text = "不该出现".to_owned();
+        let plan = draft.prepare().expect("非 7Z 忽略密码仍可压缩");
+        assert!(plan.password.is_none(), "非 7Z 计划不得携带密码");
+        assert!(draft.password.secret.text.is_empty(), "输入框必须清零");
+        assert!(draft.password.confirm.text.is_empty());
+        assert!(!draft.password.enabled);
+
+        let (args, stdin) = add_args(
+            &plan,
+            Path::new("C:/临时/out.zip"),
+            &[OsString::from("a.txt")],
+        );
+        assert!(stdin.is_none());
+        let text: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!text.iter().any(|arg| arg == "-p"), "{text:?}");
+        assert!(!text.iter().any(|arg| arg.starts_with("-p")), "{text:?}");
+        assert!(!text.iter().any(|arg| arg == "-mhe=on"), "{text:?}");
+    }
+
+    #[test]
+    fn zip_split_password_prepares_plan_and_clears_input() {
+        let temp = scratch();
+        let input = temp.path().join("in.bin");
+        std::fs::write(&input, vec![5_u8; 10_000]).unwrap();
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::Zip,
+            split: "1".to_owned(),
+            destination: Some(temp.path().join("加密分卷.zip")),
+            ..Draft::default()
+        };
+        draft.password.enabled = true;
+        draft.password.encrypt_names = true;
+        draft.password.secret.text = "分卷密码pw".to_owned();
+        draft.password.confirm.text = "分卷密码pw".to_owned();
+        let plan = draft.prepare().expect("ZIP 分卷带密码应可准备");
+        assert_eq!(
+            plan.password.as_ref().unwrap().secret.expose(),
+            "分卷密码pw"
+        );
+        assert!(
+            !plan.password.as_ref().unwrap().encrypt_names,
+            "ZIP 分卷强制不加密文件名"
+        );
+        assert!(draft.password.secret.text.is_empty());
+        assert!(draft.password.confirm.text.is_empty());
+
+        // 传统分卷同样允许密码。
+        let mut draft = Draft {
+            inputs: vec![temp.path().join("in.bin")],
+            format: Format::Zip,
+            split: "1".to_owned(),
+            classic: true,
+            destination: Some(temp.path().join("传统加密分卷.zip")),
+            ..Draft::default()
+        };
+        draft.password.enabled = true;
+        draft.password.secret.text = "传统密码".to_owned();
+        draft.password.confirm.text = "传统密码".to_owned();
+        let plan = draft.prepare().expect("ZIP 传统分卷带密码应可准备");
+        assert_eq!(plan.password.as_ref().unwrap().secret.expose(), "传统密码");
+        assert!(plan.classic_split);
+    }
+
+    #[test]
+    fn zip_split_password_mismatch_is_rejected_before_files() {
+        let temp = scratch();
+        let input = temp.path().join("in.bin");
+        std::fs::write(&input, b"a").unwrap();
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::Zip,
+            split: "1".to_owned(),
+            destination: Some(temp.path().join("out.zip")),
+            ..Draft::default()
+        };
+        draft.password.enabled = true;
+        draft.password.secret.text = "left".to_owned();
+        draft.password.confirm.text = "right".to_owned();
+        let error = draft.prepare().expect_err("两次密码不一致必须拒绝");
+        assert!(error.contains("不一致"), "{error}");
+        assert_eq!(draft.password.secret.text, "left");
+        assert_eq!(draft.password.confirm.text, "right");
+    }
+
+    #[test]
+    fn zip_split_without_password_prepares_empty() {
+        let temp = scratch();
+        let input = temp.path().join("in.bin");
+        std::fs::write(&input, b"a").unwrap();
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::Zip,
+            split: "1".to_owned(),
+            destination: Some(temp.path().join("普通分卷.zip")),
+            ..Draft::default()
+        };
+        let plan = draft.prepare().expect("无密码分卷应可准备");
+        assert!(plan.password.is_none());
+        assert!(draft.password.secret.text.is_empty());
+    }
+
+    #[test]
+    fn draft_rejects_mismatched_password_before_touching_files() {
+        let temp = scratch();
+        let input = temp.path().join("a.txt");
+        std::fs::write(&input, b"a").unwrap();
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::SevenZ,
+            destination: Some(temp.path().join("out.7z")),
+            ..Draft::default()
+        };
+        draft.password.enabled = true;
+        draft.password.secret.text = "left".to_owned();
+        draft.password.confirm.text = "right".to_owned();
+        let error = draft.prepare().expect_err("两次密码不一致必须拒绝");
+        assert!(error.contains("不一致"), "{error}");
+        // 校验失败时保留输入，方便用户改正（仅确认框内容原样）。
+        assert_eq!(draft.password.secret.text, "left");
+        assert_eq!(draft.password.confirm.text, "right");
+
+        draft.password.confirm.text = "left".to_owned();
+        let plan = draft.prepare().expect("一致的密码应通过");
+        assert_eq!(
+            plan.password.as_ref().expect("有密码").secret.expose(),
+            "left"
+        );
+        assert!(
+            draft.password.secret.text.is_empty(),
+            "取用后输入框必须清零"
+        );
+        assert!(draft.password.confirm.text.is_empty());
     }
 
     #[test]
@@ -2145,5 +3871,112 @@ mod real_engine_tests {
             assert!(metadata.len() > 0, "分卷 {} 不能为空", volume.display());
         }
         assert!(!plan.destination.exists(), "分卷结果不应留下单文件");
+    }
+
+    #[test]
+    fn native_zip_split_with_password_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = large_binary(temp.path());
+        let password = "原生分卷密码-秘密";
+        let wrong = "原生分卷密码-错误";
+
+        // 数字分卷走原生路径（other.rs 合并），不依赖随包 7z。
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::Zip,
+            split: "1".to_owned(),
+            destination: Some(temp.path().join("数字加密.zip")),
+            ..Draft::default()
+        };
+        draft.password.enabled = true;
+        draft.password.secret.text = password.to_owned();
+        draft.password.confirm.text = password.to_owned();
+        let plan = draft.prepare().expect("数字分卷加密草稿应可准备");
+        let outcome = run(&plan).expect("原生数字分卷加密应成功");
+        assert!(outcome.1.is_some());
+
+        let first = plan.destination.with_file_name("数字加密.zip.001");
+        assert!(first.exists(), "首卷应存在");
+        assert!(
+            newzip::test_with_password(&first, Some(wrong)).is_err(),
+            "错误密码必须被拒绝"
+        );
+        newzip::test_with_password(&first, Some(password)).expect("正确密码应校验成功");
+    }
+
+    #[test]
+    #[ignore = "classic split verification routes through 7z.exe and 7z.dll"]
+    fn native_classic_zip_split_with_password_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = large_binary(temp.path());
+        let password = "传统分卷密码-秘密";
+        let wrong = "传统分卷密码-错误";
+
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::Zip,
+            split: "1".to_owned(),
+            classic: true,
+            destination: Some(temp.path().join("传统加密.zip")),
+            ..Draft::default()
+        };
+        draft.password.enabled = true;
+        draft.password.secret.text = password.to_owned();
+        draft.password.confirm.text = password.to_owned();
+        let plan = draft.prepare().expect("传统分卷加密草稿应可准备");
+        let outcome = run(&plan).expect("原生传统分卷加密应成功");
+        assert!(outcome.1.is_some());
+
+        let zip_volume = plan.destination.clone();
+        assert!(zip_volume.exists(), "传统分卷 .zip 应存在");
+        assert!(
+            newzip::test_with_password(&zip_volume, Some(wrong)).is_err(),
+            "错误密码必须被拒绝"
+        );
+        newzip::test_with_password(&zip_volume, Some(password)).expect("正确密码应校验成功");
+    }
+
+    #[test]
+    #[ignore = "requires 7z.exe and 7z.dll next to test binary"]
+    fn real_engine_encrypted_names_require_password() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("隐藏名称.txt");
+        std::fs::write(&input, "需要保护的内容\n".repeat(16)).unwrap();
+
+        // 口令只在测试进程内临时构造，不写入日志或命令行。
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let password = format!("pw-{stamp}-秘密");
+        let wrong = format!("{password}-错误");
+
+        let mut draft = Draft {
+            inputs: vec![input],
+            format: Format::SevenZ,
+            level: Level::Standard,
+            solid: true,
+            destination: Some(temp.path().join("加密.7z")),
+            ..Draft::default()
+        };
+        draft.password.enabled = true;
+        draft.password.encrypt_names = true;
+        draft.password.secret.text = password.clone();
+        draft.password.confirm.text = password.clone();
+        let plan = draft.prepare().expect("加密草稿应能生成计划");
+        run(&plan).expect("真实 7z 引擎应完成加密压缩");
+
+        // 加密文件名后，无密码不能列出条目。
+        assert!(
+            newzip::list(&plan.destination).is_err(),
+            "隐藏文件名时无密码不得列出"
+        );
+        // 错误密码必须被拒绝。
+        assert!(
+            newzip::test_with_password(&plan.destination, Some(&wrong)).is_err(),
+            "错误密码必须被拒绝"
+        );
+        // 正确密码验证成功。
+        newzip::test_with_password(&plan.destination, Some(&password)).expect("正确密码应验证成功");
     }
 }

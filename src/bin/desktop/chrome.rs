@@ -1,15 +1,12 @@
-//! 经典 Windows 风格顶部菜单与蓝色工具栏。
+//! 顶部文字菜单。
 //!
 //! 本模块只负责显示与动作名称，不执行任何业务，也不处理快捷键。
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, vec2,
+    self, Align, Color32, CornerRadius, Layout, Rect, RichText, Stroke, Ui, UiBuilder, vec2,
 };
 
-const MENU_H: f32 = 26.0;
-const SMALL_BAR_H: f32 = 58.0;
-const LARGE_BAR_H: f32 = 88.0;
+pub(super) const MENU_H: f32 = 26.0;
 
 const WHITE: Color32 = Color32::WHITE;
 const INK: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C);
@@ -18,11 +15,53 @@ const DISABLED_INK: Color32 = Color32::from_rgb(0xA7, 0xAD, 0xB3);
 const MENU_HOVER: Color32 = Color32::from_rgb(0xDC, 0xEC, 0xFA);
 const MENU_ACTIVE: Color32 = Color32::from_rgb(0xC7, 0xE1, 0xF7);
 const SEPARATOR: Color32 = Color32::from_rgb(0xD9, 0xDF, 0xE5);
-const TOP_BLUE: Color32 = Color32::from_rgb(0x51, 0xA6, 0xE6);
-const BOTTOM_BLUE: Color32 = Color32::from_rgb(0x03, 0x75, 0xCF);
-const EDGE_BLUE: Color32 = Color32::from_rgb(0x2B, 0x83, 0xC7);
 
-const CODEPAGES: [(&str, u32); 15] = [
+/// 顶栏与弹出菜单的语义配色。
+///
+/// 浅色沿用上面的原始常量（与历史版本逐像素一致）；深色取自
+/// [`theme::Palette`] 的语义槽位，保证菜单文字、悬停与分隔线在暗色下同样可读，
+/// 绝不出现"深色底 + 深色字"的死角。
+#[derive(Clone, Copy)]
+struct Skin {
+    /// 顶栏 / 弹出菜单底。
+    bg: Color32,
+    ink: Color32,
+    muted: Color32,
+    disabled: Color32,
+    hover: Color32,
+    active: Color32,
+    separator: Color32,
+}
+
+impl Skin {
+    fn current(ctx: &egui::Context) -> Self {
+        let p = crate::theme::Palette::current(ctx);
+        if p.dark {
+            Self {
+                bg: p.panel,
+                ink: p.text,
+                muted: p.text_muted,
+                disabled: p.text_faint,
+                hover: p.hover,
+                active: p.selected,
+                separator: p.separator,
+            }
+        } else {
+            Self {
+                bg: WHITE,
+                ink: INK,
+                muted: MUTED,
+                disabled: DISABLED_INK,
+                hover: MENU_HOVER,
+                active: MENU_ACTIVE,
+                separator: SEPARATOR,
+            }
+        }
+    }
+}
+
+/// 代码页清单（标签, 数字）；历史模块用它校验「上次代码页」。
+pub(super) const CODEPAGES: [(&str, u32); 15] = [
     ("默认", 0),
     ("UTF-8", 65001),
     ("简体中文 GBK", 936),
@@ -47,28 +86,34 @@ pub(crate) struct State<'a> {
     /// 应用当前可交互（未忙碌）。
     pub enabled: bool,
     pub recent: &'a [std::path::PathBuf],
-    /// 0 隐藏、1 小图标、2 大图标。
-    pub toolbar: u8,
     pub topmost: bool,
     pub status: bool,
     pub codepage: u32,
+    /// 「退出后保留最近记录」勾选状态；默认关闭。
+    pub keep_recent: bool,
+    /// 上次手选的非默认合法代码页；仅用于菜单显示，点击才重读。
+    pub last_codepage: Option<u32>,
 }
 
 /// 绘制整块顶栏。调用方须提供足额 `max_rect`，宽度会铺满。
+///
+/// 顶端始终展开（与侧栏、首页状态无关）；最右侧固定一个「设置」直按钮，
+/// 与「选项 → 设置…」及 F5 走同一条 `settings` 动作。
 pub(crate) fn show(ui: &mut egui::Ui, state: State<'_>) -> Option<String> {
+    let skin = Skin::current(ui.ctx());
     let full = ui.max_rect();
-    let bar_h = match state.toolbar {
-        0 => 0.0,
-        1 => SMALL_BAR_H,
-        _ => LARGE_BAR_H,
-    };
-    let body_h = MENU_H + bar_h;
-    let body = Rect::from_min_size(full.min, vec2(full.width(), body_h));
+    let body = Rect::from_min_size(full.min, vec2(full.width(), MENU_H));
 
-    ui.painter().rect_filled(body, CornerRadius::same(0), WHITE);
+    ui.painter()
+        .rect_filled(body, CornerRadius::same(0), skin.bg);
 
     let mut action = None;
-    let menu_rect = Rect::from_min_size(body.min, vec2(body.width(), MENU_H));
+    // 菜单条与最右的「设置」直按钮各占一块矩形，互不重叠。
+    let button_w = 62.0_f32.min(body.width() * 0.25);
+    let menu_rect = Rect::from_min_size(
+        body.min,
+        vec2((body.width() - button_w - 6.0).max(0.0), MENU_H),
+    );
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(menu_rect)
@@ -86,6 +131,9 @@ pub(crate) fn show(ui: &mut egui::Ui, state: State<'_>) -> Option<String> {
                 let _ = ui.menu_button(top_label("查找(I)"), |ui| {
                     find_body(ui, &state, &mut action);
                 });
+                let _ = ui.menu_button(top_label("工具(T)"), |ui| {
+                    tools_body(ui, &state, &mut action);
+                });
                 let _ = ui.menu_button(top_label("选项(O)"), |ui| {
                     options_body(ui, &state, &mut action);
                 });
@@ -99,73 +147,100 @@ pub(crate) fn show(ui: &mut egui::Ui, state: State<'_>) -> Option<String> {
         },
     );
 
-    if bar_h > 0.0 {
-        let toolbar_rect =
-            Rect::from_min_max(egui::pos2(body.left(), menu_rect.bottom()), body.max);
-        paint_gradient(ui.painter(), toolbar_rect);
-        toolbar(ui, toolbar_rect, &state, &mut action);
-    }
+    // 菜单条最右：直接打开设置中心，与「选项 → 设置…」和 F5 完全一致。
+    // 单独占一条右对齐的窄条，绝不会被菜单项挤走或换行。
+    let right = Rect::from_min_size(
+        egui::pos2(body.right() - button_w - 6.0, body.top()),
+        vec2(button_w, MENU_H),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(right)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            top_style(ui);
+            let tip = if state.enabled {
+                "设置（F5）"
+            } else {
+                "先处理当前任务或确认框"
+            };
+            let button = egui::Button::new(top_label("设置")).min_size(vec2(0.0, MENU_H - 8.0));
+            if ui
+                .add_enabled(state.enabled, button)
+                .on_hover_text(tip)
+                .on_disabled_hover_text(tip)
+                .clicked()
+            {
+                action = Some("settings".to_owned());
+            }
+        },
+    );
 
     action
 }
 
 fn top_label(text: &str) -> RichText {
-    RichText::new(text).size(15.0).color(INK)
+    // 颜色由顶栏 / 弹出菜单的 `override_text_color` 决定（见 `top_style`），
+    // 这里不写死颜色，深浅两种主题都保持可读。
+    RichText::new(text).size(15.0)
 }
 
 fn top_style(ui: &mut Ui) {
+    let skin = Skin::current(ui.ctx());
     let v = ui.visuals_mut();
-    v.override_text_color = Some(INK);
-    v.panel_fill = WHITE;
-    v.window_fill = WHITE;
-    v.widgets.noninteractive.bg_fill = WHITE;
+    v.override_text_color = Some(skin.ink);
+    v.panel_fill = skin.bg;
+    v.window_fill = skin.bg;
+    v.widgets.noninteractive.bg_fill = skin.bg;
     v.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, INK);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, SEPARATOR);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, skin.ink);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, skin.separator);
     v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, INK);
-    v.widgets.hovered.weak_bg_fill = MENU_HOVER;
-    v.widgets.hovered.bg_fill = MENU_HOVER;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, skin.ink);
+    v.widgets.hovered.weak_bg_fill = skin.hover;
+    v.widgets.hovered.bg_fill = skin.hover;
     v.widgets.hovered.bg_stroke = Stroke::NONE;
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, INK);
-    v.widgets.active.weak_bg_fill = MENU_ACTIVE;
-    v.widgets.active.bg_fill = MENU_ACTIVE;
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, skin.ink);
+    v.widgets.active.weak_bg_fill = skin.active;
+    v.widgets.active.bg_fill = skin.active;
     v.widgets.active.bg_stroke = Stroke::NONE;
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, INK);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, skin.ink);
     ui.spacing_mut().button_padding = vec2(6.0, 2.0);
     ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
 }
 
 fn popup_style(ui: &mut Ui) {
+    let skin = Skin::current(ui.ctx());
     let v = ui.visuals_mut();
-    v.override_text_color = Some(INK);
-    v.panel_fill = WHITE;
-    v.window_fill = WHITE;
-    v.widgets.noninteractive.bg_fill = WHITE;
+    v.override_text_color = Some(skin.ink);
+    v.panel_fill = skin.bg;
+    v.window_fill = skin.bg;
+    v.widgets.noninteractive.bg_fill = skin.bg;
     v.widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, INK);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, skin.ink);
     v.widgets.noninteractive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, INK);
-    v.widgets.hovered.weak_bg_fill = MENU_HOVER;
-    v.widgets.hovered.bg_fill = MENU_HOVER;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, skin.ink);
+    v.widgets.hovered.weak_bg_fill = skin.hover;
+    v.widgets.hovered.bg_fill = skin.hover;
     v.widgets.hovered.bg_stroke = Stroke::NONE;
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, INK);
-    v.widgets.active.weak_bg_fill = MENU_ACTIVE;
-    v.widgets.active.bg_fill = MENU_ACTIVE;
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, skin.ink);
+    v.widgets.active.weak_bg_fill = skin.active;
+    v.widgets.active.bg_fill = skin.active;
     v.widgets.active.bg_stroke = Stroke::NONE;
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, INK);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, skin.ink);
     ui.spacing_mut().button_padding = vec2(9.0, 3.0);
     ui.spacing_mut().item_spacing = vec2(2.0, 1.0);
 }
 
 fn menu_separator(ui: &mut Ui) {
+    let skin = Skin::current(ui.ctx());
     let old = ui.visuals().widgets.noninteractive.bg_stroke;
-    ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, SEPARATOR);
+    ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, skin.separator);
     ui.separator();
     ui.visuals_mut().widgets.noninteractive.bg_stroke = old;
 }
@@ -178,13 +253,14 @@ fn action_item(
     action: &mut Option<String>,
     value: &str,
 ) {
-    let color = if enabled { INK } else { DISABLED_INK };
+    let skin = Skin::current(ui.ctx());
+    let color = if enabled { skin.ink } else { skin.disabled };
     let mut button = egui::Button::new(RichText::new(label).size(13.0).color(color));
     if let Some(shortcut) = shortcut {
         button = button.shortcut_text(RichText::new(shortcut).size(12.0).color(if enabled {
-            MUTED
+            skin.muted
         } else {
-            DISABLED_INK
+            skin.disabled
         }));
     }
     if ui.add_enabled(enabled, button).clicked() {
@@ -215,12 +291,13 @@ fn recent_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
     ui.set_min_width(286.0);
 
     if state.recent.is_empty() {
+        let skin = Skin::current(ui.ctx());
         let _ = ui.add_enabled(
             false,
             egui::Button::new(
                 RichText::new("（无最近记录）")
                     .size(13.0)
-                    .color(DISABLED_INK),
+                    .color(skin.disabled),
             ),
         );
     } else {
@@ -251,6 +328,17 @@ fn recent_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
         action,
         "clear_recent",
     );
+    menu_separator(ui);
+    // 默认关闭：只有勾选后才允许把最近记录写到磁盘。
+    check_item(
+        ui,
+        state.enabled,
+        state.keep_recent,
+        "退出后保留最近记录",
+        None,
+        action,
+        "toggle_keep_recent",
+    );
 }
 
 fn file_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
@@ -274,12 +362,20 @@ fn file_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
     menu_separator(ui);
     action_item(ui, loaded, "关闭压缩包", Some("F4"), action, "close");
     menu_separator(ui);
-    action_item(ui, ready, "新建 ZIP 文件…", Some("Ctrl+N"), action, "pack");
-    action_item(ui, ready, "新建 ZIP 文件夹…", None, action, "pack_dir");
+    // 未指明格式的入口（Ctrl+N）按设置中心的默认压缩格式建包：默认 ZIP 且
+    // 标准等级、不分卷、不校验时走主界面 ZIP 面板（可设 AES-256 密码）。
+    action_item(ui, ready, "新建压缩包…", Some("Ctrl+N"), action, "pack");
+    // 显式命令固定格式：新建 ZIP 一定生成 ZIP，新建 7Z 一定生成 7Z。
+    action_item(ui, ready, "新建 ZIP 文件…", None, action, "pack_zip");
+    action_item(ui, ready, "新建 ZIP 文件夹…", None, action, "pack_zip_dir");
+    action_item(ui, ready, "新建 7Z 压缩包…", None, action, "pack_7z");
+    action_item(ui, ready, "新建 7Z 文件夹…", None, action, "pack_7z_dir");
     action_item(ui, ready, "其他格式压缩…", None, action, "advanced");
     action_item(ui, ready, "新建窗口", None, action, "new_window");
     action_item(ui, ready, "以管理员身份打开新窗口…", None, action, "admin");
     action_item(ui, loaded, "复制压缩包另存…", None, action, "save_as");
+    // 另存为 ZIP：把 RAR/7Z/TAR 等只读容器转换为新 ZIP；普通 ZIP 由 actions 拒绝。
+    action_item(ui, loaded, "另存为 ZIP…", None, action, "convert");
     // 自解压包只由普通 ZIP 生成，且生成后不会被本程序运行；详细校验交给 actions。
     action_item(ui, loaded, "生成自解压包…", None, action, "sfx");
     action_item(ui, loaded, "打开所在位置", None, action, "location");
@@ -310,6 +406,17 @@ fn file_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
         "extract_here",
     );
     action_item(ui, loaded, "解压到桌面新文件夹", None, action, "desktop");
+    // 智能解压按包内结构挑目标；已有目录只进冲突预览，新目录须先确认完整路径。
+    action_item(ui, loaded, "智能解压到此处…", None, action, "smart_extract");
+    // 合并解压写入用户选定的已有文件夹；是否覆盖、如何处理同名文件由确认面板决定。
+    action_item(
+        ui,
+        loaded,
+        "合并解压到已有文件夹…",
+        None,
+        action,
+        "merge_extract",
+    );
     menu_separator(ui);
     // 实验性省空间解压不依赖已打开的压缩包，支持单卷与传统/数字分片卷组；
     // 非 Windows 构建只显示为不可用。
@@ -370,6 +477,14 @@ fn edit_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
         action,
         "edit_text",
     );
+    action_item(
+        ui,
+        edit && state.selected,
+        "用外部编辑器编辑…",
+        None,
+        action,
+        "edit_external",
+    );
     menu_separator(ui);
     action_item(ui, loaded, "全选", Some("Ctrl+A"), action, "select_all");
     action_item(ui, loaded, "反向选择", None, action, "invert");
@@ -392,6 +507,28 @@ fn find_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
     let loaded = state.enabled && state.loaded;
     action_item(ui, loaded, "查找文件…", Some("Ctrl+F"), action, "search");
     action_item(ui, loaded, "跨目录查找（切换）", None, action, "global");
+}
+
+fn tools_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
+    popup_style(ui);
+    ui.set_min_width(238.0);
+
+    let ready = state.enabled;
+    // 修复损坏的 ZIP 与是否已打开压缩包无关：入口自行选择源包与新包路径。
+    action_item(ui, ready, "修复损坏的 ZIP…", None, action, "repair");
+    menu_separator(ui);
+    // AMSI 扫描只读当前压缩包的原始字节；判定由系统防护软件给出。
+    let loaded = ready && state.loaded;
+    action_item(ui, loaded, "恶意软件扫描（AMSI）…", None, action, "scan");
+    // 逐项扫描会解出包内每个文件再送检，跳过项单独计数；与整包扫描并列。
+    action_item(
+        ui,
+        loaded,
+        "逐项扫描包内文件（AMSI）…",
+        None,
+        action,
+        "scan_entries",
+    );
 }
 
 fn options_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
@@ -426,26 +563,6 @@ fn view_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
         action,
         "status",
     );
-    let _ = ui.menu_button(top_label("工具栏"), |ui| {
-        popup_style(ui);
-        ui.set_min_width(160.0);
-        for (code, label) in [(0u8, "隐藏"), (1, "小图标"), (2, "大图标")] {
-            let value = format!("toolbar:{code}");
-            check_item(
-                ui,
-                state.enabled,
-                state.toolbar == code,
-                label,
-                Some(match code {
-                    0 => "0",
-                    1 => "1",
-                    _ => "2",
-                }),
-                action,
-                &value,
-            );
-        }
-    });
     check_item(
         ui,
         ready,
@@ -471,6 +588,18 @@ fn help_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
 fn codepage_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
     popup_style(ui);
     ui.set_min_width(226.0);
+
+    // 自动检测只是触发一次后台识别，实际代码页由识别结果决定，因此这里不画
+    // 勾选状态；识别不出或存在歧义时会提示手动选择。
+    action_item(
+        ui,
+        state.enabled && state.loaded,
+        "自动检测（仅浏览）",
+        Some("自动"),
+        action,
+        "codepage:auto",
+    );
+    menu_separator(ui);
 
     for (label, code) in CODEPAGES {
         let value = format!("codepage:{code}");
@@ -500,309 +629,21 @@ fn codepage_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
             &value,
         );
     }
-}
 
-fn open_menu(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
-    popup_style(ui);
-    ui.set_min_width(286.0);
-    action_item(
-        ui,
-        state.enabled,
-        "打开压缩包…",
-        Some("Ctrl+O"),
-        action,
-        "open",
-    );
-    menu_separator(ui);
-    let _ = ui.menu_button(top_label("最近打开"), |ui| {
-        recent_body(ui, state, action)
-    });
-    action_item(
-        ui,
-        state.enabled && !state.recent.is_empty(),
-        "清除最近记录",
-        None,
-        action,
-        "clear_recent",
-    );
-}
-
-fn extract_menu(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
-    popup_style(ui);
-    ui.set_min_width(278.0);
-    let loaded = state.enabled && state.loaded;
-    action_item(
-        ui,
-        loaded,
-        "全部解压…",
-        Some("Ctrl+E"),
-        action,
-        "extract_all",
-    );
-    action_item(
-        ui,
-        loaded && state.selected,
-        "解压选中项…",
-        None,
-        action,
-        "extract",
-    );
-    menu_separator(ui);
-    action_item(
-        ui,
-        loaded,
-        "解压到同级新文件夹",
-        None,
-        action,
-        "extract_here",
-    );
-    action_item(ui, loaded, "解压到桌面新文件夹", None, action, "desktop");
-}
-
-fn create_menu(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
-    popup_style(ui);
-    ui.set_min_width(250.0);
-    action_item(
-        ui,
-        state.enabled,
-        "新建 ZIP 文件…",
-        Some("Ctrl+N"),
-        action,
-        "pack",
-    );
-    action_item(
-        ui,
-        state.enabled,
-        "新建 ZIP 文件夹…",
-        None,
-        action,
-        "pack_dir",
-    );
-    menu_separator(ui);
-    action_item(ui, state.enabled, "其他格式压缩…", None, action, "advanced");
-}
-
-fn add_menu(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
-    popup_style(ui);
-    ui.set_min_width(238.0);
-    let edit = state.enabled && state.loaded && state.writable;
-    action_item(ui, edit, "添加文件…", Some("Ins"), action, "add");
-    action_item(ui, edit, "添加文件夹…", None, action, "add_dir");
-}
-
-fn toolbar(ui: &mut Ui, rect: Rect, state: &State<'_>, action: &mut Option<String>) {
-    ui.painter().hline(
-        rect.x_range(),
-        rect.top() + 0.5,
-        Stroke::new(1.0_f32, EDGE_BLUE),
-    );
-
-    let gap = 2.0;
-    // 常规窗口约 100-116 像素；极窄时稍微压缩，保证 8 个按钮都完整可见。
-    let width = ((rect.width() - 8.0 - 7.0 * gap) / 8.0).clamp(88.0, 116.0);
-    let height = (rect.height() - 4.0).max(1.0);
-    let icon_size = if rect.height() > 72.0 { 40.0 } else { 27.0 };
-    let font = FontId::proportional(16.0);
-
-    let mut x = rect.left() + 4.0;
-    for (i, label) in [
-        "打开",
-        "解压",
-        "新建",
-        "添加",
-        "删除",
-        "测试",
-        "查看",
-        "代码页",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let button = Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(width, height));
-        x += width + gap;
-
-        let enabled = match i {
-            0 | 2 | 6 => state.enabled,
-            1 | 5 | 7 => state.enabled && state.loaded,
-            3 => state.enabled && state.loaded && state.writable,
-            _ => state.enabled && state.loaded && state.writable && state.selected,
-        };
-
-        let split = i < 4;
-        let arrow_w = if split { 18.0 } else { 0.0 };
-        let main_rect = Rect::from_min_max(
-            button.min,
-            egui::pos2(button.right() - arrow_w, button.bottom()),
-        );
-        let arrow_rect = Rect::from_min_max(
-            egui::pos2(button.right() - arrow_w, button.top()),
-            button.max,
-        );
-
-        let main_id = ui.make_persistent_id(("nz_chrome_main", i));
-        let main_resp = ui.interact(
-            main_rect,
-            main_id,
-            if enabled {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        );
-        if enabled && main_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let main_pressed = enabled && main_resp.is_pointer_button_down_on();
-        let main_hovered = enabled && main_resp.hovered();
-        paint_button_face(ui.painter(), main_rect, main_hovered, main_pressed);
-
-        let arrow_resp = if split {
-            let resp = ui.interact(
-                arrow_rect,
-                ui.make_persistent_id(("nz_chrome_arrow", i)),
-                if enabled {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            );
-            if enabled && resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let pressed = enabled && resp.is_pointer_button_down_on();
-            let hovered = enabled && resp.hovered();
-            paint_button_face(ui.painter(), arrow_rect, hovered, pressed);
-            ui.painter().line_segment(
-                [
-                    egui::pos2(button.right() - arrow_w, button.top() + 7.0),
-                    egui::pos2(button.right() - arrow_w, button.bottom() - 7.0),
-                ],
-                Stroke::new(1.0_f32, Color32::from_white_alpha(70)),
-            );
-            Some(resp)
-        } else {
-            None
-        };
-
-        let ink = if enabled {
-            WHITE
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 112)
-        };
-        let label_color = if enabled {
-            WHITE
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 126)
-        };
-
-        let icon_c = egui::pos2(
-            main_rect.center().x,
-            button.top() + if rect.height() > 72.0 { 28.0 } else { 19.0 },
-        );
-        icon(ui.painter(), icon_c, icon_size / 40.0, i, ink);
-
-        let label_pos = egui::pos2(
-            main_rect.center().x,
-            button.bottom() - if rect.height() > 72.0 { 13.0 } else { 11.0 },
-        );
-        ui.painter().text(
-            label_pos + vec2(0.5, 0.5),
-            Align2::CENTER_CENTER,
-            label,
-            font.clone(),
-            Color32::from_black_alpha(48),
-        );
-        ui.painter().text(
-            label_pos,
-            Align2::CENTER_CENTER,
-            label,
-            font.clone(),
-            label_color,
-        );
-
-        if split {
-            let c = arrow_rect.center();
-            let stroke = Stroke::new(1.6_f32, ink);
-            ui.painter().line_segment(
-                [egui::pos2(c.x - 3.5, c.y - 1.5), egui::pos2(c.x, c.y + 2.0)],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x + 3.5, c.y - 1.5)],
-                stroke,
-            );
-        }
-
-        if i < 6 && main_resp.clicked() {
-            *action = Some(
-                match i {
-                    0 => "open",
-                    1 => {
-                        if state.selected {
-                            "extract"
-                        } else {
-                            "extract_all"
-                        }
-                    }
-                    2 => "pack",
-                    3 => "add",
-                    4 => "delete",
-                    _ => "verify",
-                }
-                .to_owned(),
-            );
-        }
-
-        if enabled {
-            let popup = match i {
-                0..=3 => arrow_resp.as_ref(),
-                6 => Some(&main_resp),
-                7 => Some(&main_resp),
-                _ => None,
-            };
-            if let Some(response) = popup {
-                let _ = egui::Popup::menu(response).show(|ui| match i {
-                    0 => open_menu(ui, state, action),
-                    1 => extract_menu(ui, state, action),
-                    2 => create_menu(ui, state, action),
-                    3 => add_menu(ui, state, action),
-                    6 => view_body(ui, state, action),
-                    _ => codepage_body(ui, state, action),
-                });
-            }
-        }
-    }
-}
-
-fn paint_button_face(painter: &egui::Painter, rect: Rect, hovered: bool, pressed: bool) {
-    if pressed {
-        painter.rect_filled(
-            rect.shrink(1.0),
-            CornerRadius::same(3),
-            Color32::from_black_alpha(34),
-        );
-    } else if hovered {
-        painter.rect_filled(
-            rect.shrink(1.0),
-            CornerRadius::same(3),
-            Color32::from_white_alpha(28),
+    // 上次手选的非默认代码页：只显示条目，点击后才按既有 `codepage:N` 重新读取，
+    // 绝不自动应用到任何压缩包。
+    if let Some(codepage) = state.last_codepage {
+        menu_separator(ui);
+        let value = format!("codepage:{codepage}");
+        action_item(
+            ui,
+            state.enabled && state.loaded,
+            &format!("上次代码页 {codepage}"),
+            None,
+            action,
+            &value,
         );
     }
-}
-
-fn paint_gradient(painter: &egui::Painter, rect: Rect) {
-    let mut mesh = egui::Mesh::default();
-    let uv = egui::pos2(0.0, 0.0);
-    for (pos, color) in [
-        (rect.left_top(), TOP_BLUE),
-        (rect.right_top(), TOP_BLUE),
-        (rect.right_bottom(), BOTTOM_BLUE),
-        (rect.left_bottom(), BOTTOM_BLUE),
-    ] {
-        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
-    }
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn shorten(text: &str, max_chars: usize) -> String {
@@ -812,168 +653,4 @@ fn shorten(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
-}
-
-fn icon(p: &egui::Painter, c: Pos2, s: f32, kind: usize, ink: Color32) {
-    let stroke = Stroke::new((1.9 * s).max(1.1), ink);
-    let thin = Stroke::new((1.5 * s).max(1.0), ink);
-
-    match kind {
-        0 => {
-            polygon(
-                p,
-                c,
-                s,
-                &[
-                    (-17.0, -12.0),
-                    (-7.0, -12.0),
-                    (-3.0, -8.0),
-                    (17.0, -8.0),
-                    (17.0, 12.0),
-                    (-17.0, 12.0),
-                ],
-                stroke,
-            );
-            polygon(
-                p,
-                c,
-                s,
-                &[(-15.0, 12.0), (-11.0, -2.0), (19.0, -2.0), (14.0, 12.0)],
-                stroke,
-            );
-        }
-        1 => {
-            rect_stroke(p, c, s, (-14.0, -18.0, 14.0, 4.0), 2.0, stroke);
-            line(p, c, s, &[(0.0, -16.0), (0.0, 1.0)], thin);
-            for y in [-13.0, -10.0, -7.0, -4.0, -1.0] {
-                line(p, c, s, &[(-4.0, y), (4.0, y)], thin);
-            }
-            line(p, c, s, &[(0.0, 7.0), (0.0, 17.0)], stroke);
-            line(p, c, s, &[(-5.0, 12.0), (0.0, 17.0), (5.0, 12.0)], stroke);
-        }
-        2 => {
-            polygon(
-                p,
-                c,
-                s,
-                &[(-16.0, -3.0), (16.0, -3.0), (16.0, 15.0), (-16.0, 15.0)],
-                stroke,
-            );
-            polygon(
-                p,
-                c,
-                s,
-                &[(-16.0, -3.0), (-11.0, -11.0), (16.0, -11.0), (16.0, -3.0)],
-                stroke,
-            );
-            line(p, c, s, &[(11.0, 4.0), (11.0, 14.0)], stroke);
-            line(p, c, s, &[(6.0, 9.0), (16.0, 9.0)], stroke);
-        }
-        3 => {
-            polygon(
-                p,
-                c,
-                s,
-                &[
-                    (-11.0, -17.0),
-                    (-3.0, -17.0),
-                    (9.0, -5.0),
-                    (9.0, 17.0),
-                    (-11.0, 17.0),
-                ],
-                stroke,
-            );
-            line(p, c, s, &[(-3.0, -17.0), (-3.0, -5.0), (9.0, -5.0)], thin);
-            line(p, c, s, &[(0.0, 4.0), (0.0, 14.0)], stroke);
-            line(p, c, s, &[(-5.0, 9.0), (5.0, 9.0)], stroke);
-        }
-        4 => {
-            polygon(
-                p,
-                c,
-                s,
-                &[
-                    (-11.0, -17.0),
-                    (-3.0, -17.0),
-                    (9.0, -5.0),
-                    (9.0, 17.0),
-                    (-11.0, 17.0),
-                ],
-                stroke,
-            );
-            line(p, c, s, &[(-3.0, -17.0), (-3.0, -5.0), (9.0, -5.0)], thin);
-            line(p, c, s, &[(-5.0, 9.0), (5.0, 9.0)], stroke);
-        }
-        5 => {
-            polygon(
-                p,
-                c,
-                s,
-                &[
-                    (1.0, -18.0),
-                    (-10.0, 2.0),
-                    (-2.0, 2.0),
-                    (-4.0, 18.0),
-                    (10.0, -4.0),
-                    (1.0, -4.0),
-                ],
-                stroke,
-            );
-        }
-        6 => {
-            for y in [-10.0, 0.0, 10.0] {
-                p.circle_filled(sc(c, s, -13.0, y), 1.9 * s, ink);
-                line(p, c, s, &[(-7.0, y), (15.0, y)], thin);
-            }
-        }
-        _ => {
-            p.circle_stroke(c, 15.0 * s, stroke);
-            let half = |y: f32| (225.0 - y * y).sqrt();
-            for y in [-8.0, 0.0, 8.0] {
-                line(p, c, s, &[(-half(y), y), (half(y), y)], thin);
-            }
-            let pts: Vec<Pos2> = (0..=48)
-                .map(|i| {
-                    let a = i as f32 / 48.0 * std::f32::consts::TAU;
-                    sc(c, s, 6.5 * a.cos(), 15.0 * a.sin())
-                })
-                .collect();
-            p.add(egui::Shape::line(pts, thin));
-        }
-    }
-}
-
-fn sc(c: Pos2, s: f32, x: f32, y: f32) -> Pos2 {
-    egui::pos2(c.x + x * s, c.y + y * s)
-}
-
-fn line(p: &egui::Painter, c: Pos2, s: f32, points: &[(f32, f32)], stroke: Stroke) {
-    p.add(egui::Shape::line(
-        points.iter().map(|&(x, y)| sc(c, s, x, y)).collect(),
-        stroke,
-    ));
-}
-
-fn polygon(p: &egui::Painter, c: Pos2, s: f32, points: &[(f32, f32)], stroke: Stroke) {
-    p.add(egui::Shape::closed_line(
-        points.iter().map(|&(x, y)| sc(c, s, x, y)).collect(),
-        stroke,
-    ));
-}
-
-fn rect_stroke(
-    p: &egui::Painter,
-    c: Pos2,
-    s: f32,
-    (x0, y0, x1, y1): (f32, f32, f32, f32),
-    radius: f32,
-    stroke: Stroke,
-) {
-    let rect = Rect::from_min_max(sc(c, s, x0, y0), sc(c, s, x1, y1));
-    p.rect_stroke(
-        rect,
-        CornerRadius::same((radius * s).round().max(0.0) as u8),
-        stroke,
-        StrokeKind::Inside,
-    );
 }

@@ -1,5 +1,5 @@
-//! 7z / RAR / TAR / CAB / ISO / UDF support backed by the official bundled
-//! `7z.exe` + `7z.dll`.
+//! 7z / RAR / TAR / CAB / ISO / UDF / LZH support backed by the official
+//! bundled `7z.exe` + `7z.dll`.
 //!
 //! The engine is always resolved next to the running executable, never through
 //! `PATH`, and is spawned directly with `std::process::Command` (no shell).  On
@@ -75,6 +75,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread::{self, JoinHandle};
 
+pub(crate) mod solid;
 mod volumes;
 
 /// Maximum number of archive entries (files and directories).
@@ -170,7 +171,7 @@ fn ensure_supported(archive: &Path) -> Result<()> {
         .with_context(|| format!("读取压缩包签名失败: {}", archive.display()))?;
     if !supported {
         bail!(
-            "压缩包 {} 的签名不是受支持的容器（7z/RAR/TAR/CAB/ISO/UDF），seven 模块拒绝处理",
+            "压缩包 {} 的签名不是受支持的容器（7z/RAR/TAR/CAB/ISO/UDF/LZH），seven 模块拒绝处理",
             archive.display()
         );
     }
@@ -798,6 +799,9 @@ struct RawEntry {
     device: Option<String>,
     /// `Volume Index` 声明的所属分卷；单卷为空。范围检查在预检阶段完成。
     volume_index: Option<u64>,
+    /// 引擎打印的 `CRC` 是否为真正的 CRC32。LZH 头里存的是 16 位 CRC-16，
+    /// 7-Zip 仍按 8 位十六进制打印，这类条目改由引擎自己核对校验和。
+    crc_is_crc32: bool,
 }
 
 fn raw_entry(fields: Fields, archive: &Path) -> Result<RawEntry> {
@@ -934,7 +938,27 @@ fn raw_entry(fields: Fields, archive: &Path) -> Result<RawEntry> {
         reparse,
         device,
         volume_index,
+        // 默认按 CRC32 处理；`finish_listing` 对 LZH 改成由引擎自校验。
+        crc_is_crc32: true,
     })
+}
+
+/// `Errors: 1`、`Warnings: 1`、`Sub items Errors: 1` 这类汇总行。
+///
+/// 它们由 7-Zip 印在最后一个数据块之后，计数之外没有别的信息；真正的原因在
+/// 头部 `ERRORS:`/`WARNINGS:` 块（会转成 `errors`/`warnings` 头字段并在这里
+/// 被拒绝）、stderr 与退出码里。只认「名称 + 数字」的固定形状，别的一律交回
+/// 严格解析器报错，绝不放宽成「忽略一切非键值行」。
+fn is_summary_line(line: &str) -> bool {
+    let Some((name, count)) = line.rsplit_once(": ") else {
+        return false;
+    };
+    let name = name.strip_prefix("Sub items ").unwrap_or(name);
+    matches!(
+        name,
+        "Errors" | "Warnings" | "Open Errors" | "Sub items Errors"
+    ) && !count.is_empty()
+        && count.chars().all(|c| c.is_ascii_digit())
 }
 
 #[derive(Debug)]
@@ -948,7 +972,9 @@ struct Listing {
 
 /// Archive `Type` values this module understands.  Compared lowercased, which
 /// is how 7-Zip 26.06 prints them apart from `Rar5`/`Cab`/`Iso`/`Udf`.
-const SUPPORTED_TYPES: &[&str] = &["7z", "rar", "rar5", "tar", "cab", "iso", "udf", "zip"];
+const SUPPORTED_TYPES: &[&str] = &[
+    "7z", "rar", "rar5", "tar", "cab", "iso", "udf", "zip", "lzh",
+];
 
 fn finish_listing(
     header: Fields,
@@ -962,7 +988,7 @@ fn finish_listing(
         .trim()
         .to_ascii_lowercase();
     if !SUPPORTED_TYPES.contains(&archive_type.as_str()) {
-        bail!("不支持的压缩包类型 {archive_type:?}（seven 模块只处理 7z/RAR/TAR/CAB/ISO/UDF）");
+        bail!("不支持的压缩包类型 {archive_type:?}（seven 模块只处理 7z/RAR/TAR/CAB/ISO/UDF/LZH）");
     }
     let solid = parse_bool_flag(header.get("solid"), "Solid")?;
     let multivolume = flagged(header.get("multivolume"));
@@ -1044,6 +1070,13 @@ fn finish_listing(
         || header
             .get("method")
             .is_some_and(|method| method.to_ascii_uppercase().contains("AES"));
+    // LZH 的 `CRC` 是 16 位 CRC-16（按方法族不同），不是 CRC32；见
+    // [`RawEntry::crc_is_crc32`]。其它容器打印的都是真正的 CRC32。
+    let crc_is_crc32 = archive_type != "lzh";
+    let mut entries = entries;
+    for entry in &mut entries {
+        entry.crc_is_crc32 = crc_is_crc32;
+    }
     Ok(Listing {
         solid,
         header_encrypted,
@@ -1135,6 +1168,8 @@ fn parse_listing_with<R: BufRead>(
     let mut listing_bytes = 0_usize;
     let mut comment_block: Option<CommentBlock> = None;
     let mut expect_comment_brace = false;
+    // 头里的 `ERRORS:`/`WARNINGS:` 诊断块：`(标记, 是否错误, 已收集原因)`。
+    let mut header_diagnostic: Option<(String, bool, String)> = None;
 
     loop {
         let line = read_line_capped(&mut reader, MAX_LIST_LINE)
@@ -1222,6 +1257,49 @@ fn parse_listing_with<R: BufRead>(
                 saw_password_prompt = true;
                 continue;
             }
+            // `ERRORS:` / `WARNINGS:` 头内诊断块：一行标记，随后是若干纯文本
+            // 原因行（`Unexpected end of archive`、`There are data after the
+            // end of archive`），直到下一个属性行/分隔线/空行为止。它们不是
+            // `Key = Value`，旧解析器会报「格式有歧义」，用户只看到解析器抱怨。
+            // 这里用状态记录原因，遇到终止行时把该行交回正常处理（不吞掉
+            // `Physical Size`/`Blocks` 这类后续属性）。
+            if let Some((kind, is_error, reason)) = header_diagnostic.as_mut() {
+                let continues = !trimmed.is_empty()
+                    && trimmed != "--"
+                    && trimmed != "----------"
+                    && property_line(&line).is_none();
+                if continues {
+                    if trimmed.chars().any(char::is_control) {
+                        bail!(
+                            "压缩包 {} 的 {kind} 诊断块第 {line_no} 行无法解析: {line:?}",
+                            archive.display()
+                        );
+                    }
+                    if !reason.is_empty() {
+                        reason.push_str("; ");
+                    }
+                    reason.push_str(trimmed);
+                    continue;
+                }
+                // `ERRORS:` 表示引擎已判定这份归档损坏（截断、头错误），列出
+                // 时不能让上半截列表看起来像完整归档；`WARNINGS:` 只是提示
+                // （例如归档末尾多了几个字节），7z 仍正常列出，这里不拒绝。
+                if *is_error {
+                    bail!(
+                        "压缩包 {} 的 7z 列表报告 {kind}: {reason}",
+                        archive.display()
+                    );
+                }
+                header_diagnostic = None;
+            }
+            if trimmed == "ERRORS:" {
+                header_diagnostic = Some(("ERRORS".to_string(), true, String::new()));
+                continue;
+            }
+            if trimmed == "WARNINGS:" {
+                header_diagnostic = Some(("WARNINGS".to_string(), false, String::new()));
+                continue;
+            }
             if trimmed == "----------" {
                 in_files = true;
                 header_fields = Some(if !header_current.is_empty() {
@@ -1265,6 +1343,12 @@ fn parse_listing_with<R: BufRead>(
             flush_file_block(&mut current, &mut entries, archive)?;
             continue;
         }
+        // 汇总行在最后一个数据块之后的空行后面；它不是条目属性，也不是条目
+        // 数据。原因已经由头部块拒绝或由 stderr/退出码给出，这里只跳过固定
+        // 形状的计数行，其余无法解析的文本仍交给严格解析器报错。
+        if is_summary_line(trimmed) {
+            continue;
+        }
         let (key, value) = property_line(&line)
             .ok_or_else(|| anyhow!("文件列表第 {line_no} 行格式有歧义: {line:?}"))?;
         current.insert(key, value, "文件条目")?;
@@ -1280,11 +1364,17 @@ fn parse_listing_with<R: BufRead>(
     if in_files {
         flush_file_block(&mut current, &mut entries, archive)?;
         let header = header_fields.ok_or_else(|| anyhow!("7z 列表输出缺少 archive 头"))?;
+        // 7-Zip 对**空** TAR 只打印头与分隔线、不打印任何条目。这种输出与被
+        // 截断或被垃圾数据填满的 TAR 完全一样，用户看到的是"空包"而不是
+        // "内层损坏"。TAR 没有自带条目索引，因此这里按字节再核对一次结构
+        // （头块校验和、数据边界、终止块），其余类型保持原有判定。
+        if entries.is_empty() && is_tar_header(&header) {
+            validate_direct_tar(archive)?;
+        }
         return finish_listing(header, entries, archive, volumes);
     }
 
-    // No separator: only an empty archive is acceptable.  A non-zero Blocks
-    // value means the output was truncated or malformed.
+    // 没有 `----------` 分隔线：截断输出或加密文件头，TAR 也不例外。
     let header = if !header_current.is_empty() {
         header_current
     } else {
@@ -1297,12 +1387,13 @@ fn parse_listing_with<R: BufRead>(
     let blocks = header.get("blocks").map(|value| value.trim());
     let empty_archive = match blocks {
         Some("0") => true,
-        // RAR 4.x headers do not always expose Blocks, and TAR/CAB/ISO/UDF
-        // never print it; an archive without files is listed without the
+        // RAR 4.x headers do not always expose Blocks, and CAB/ISO/UDF/LZH never
+        // print it; an archive without files is listed without the
         // `----------` separator.
-        None => matches!(archive_type.as_str(), "rar" | "tar" | "cab" | "iso" | "udf"),
+        None => matches!(archive_type.as_str(), "rar" | "cab" | "iso" | "udf" | "lzh"),
         Some(_) => false,
     };
+
     if !empty_archive {
         // No separator means no file block was ever printed.  With an encrypted
         // file header 7-Zip stops right after its stdout password prompt, so the
@@ -1328,6 +1419,24 @@ fn parse_listing_with<R: BufRead>(
         );
     }
     finish_listing(header, Vec::new(), archive, volumes)
+}
+
+/// 压缩包头是否声明 `Type = tar`（忽略大小写）。
+fn is_tar_header(header: &Fields) -> bool {
+    header
+        .get("type")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("tar"))
+}
+
+/// 7-Zip 对空 TAR 给出的输出与"截断/垃圾数据"完全相同，因此按字节再核对
+/// 一次真实 TAR 结构。失败时把错误如实报给用户（"内层已损坏"），绝不放行
+/// 一个看起来空、实际损坏的归档。
+fn validate_direct_tar(archive: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive)
+        .with_context(|| format!("打开 TAR {} 失败", archive.display()))?;
+    crate::tarstream::validate(std::io::BufReader::with_capacity(READ_BUF, file))
+        .with_context(|| format!("TAR {} 的结构校验失败", archive.display()))?;
+    Ok(())
 }
 
 fn flush_file_block(
@@ -1483,6 +1592,25 @@ struct CheckedEntry {
     crc: Option<u32>,
     /// Whether the engine needs the password to decode this entry's data.
     encrypted: bool,
+    /// 引擎报告的 CRC 是否真的是 CRC32。
+    ///
+    /// LZH 头里的 `CRC` 是 CRC-16（方法相关的 16 位校验），7-Zip 在 `-slt`
+    /// 里把它补成 8 位十六进制打印，看起来和 CRC32 一模一样。拿它当 CRC32
+    /// 比对必然失败，所以这种条目改为「校验和由引擎自己核对」：`7z t` 与
+    /// `x -so` 仍会在数据错误时返回非零退出码，本模块只在有真实 CRC32 时
+    /// 再自己算一遍。
+    crc_is_crc32: bool,
+}
+
+impl CheckedEntry {
+    /// 可用于本地校验的 CRC32；LZH 的 16 位校验或不存在的校验都返回 `None`。
+    fn expected_crc32(&self) -> Option<u32> {
+        if self.crc_is_crc32 {
+            self.crc.or_else(|| (self.entry.size == 0).then_some(0))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1537,21 +1665,33 @@ fn validate_listing_volumes(
             archive.display()
         );
     }
-    if listing.entries.len() > MAX_ENTRIES {
+    validate_entries(archive, listing.entries, secret, volume_set)
+}
+
+/// 逐条预检：加密、链接、设备节点、重解析点、分卷归属、`@` 前缀、路径安全化
+/// 与大小写/重名/文件目录冲突。`validate_listing_volumes` 与复合流内层 TAR
+/// （[`check_solid`]）共用这一份规则。
+fn validate_entries(
+    archive: &Path,
+    raws: Vec<RawEntry>,
+    secret: &Secret,
+    volume_set: Option<volumes::VolumeSet>,
+) -> Result<CheckedArchive> {
+    if raws.len() > MAX_ENTRIES {
         bail!(
             "压缩包 {} 有 {} 个条目，超过上限 {MAX_ENTRIES}",
             archive.display(),
-            listing.entries.len()
+            raws.len()
         );
     }
 
     let mut kinds: HashMap<String, Kind> = HashMap::new();
     let mut explicit: HashSet<String> = HashSet::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut entries: Vec<CheckedEntry> = Vec::with_capacity(listing.entries.len());
+    let mut entries: Vec<CheckedEntry> = Vec::with_capacity(raws.len());
     let mut total: u64 = 0;
 
-    for raw in listing.entries {
+    for raw in raws {
         // An AES method marks data encryption even when the `Encrypted` flag
         // itself is not printed for the entry.
         let encrypted = raw.encrypted || raw.method.to_ascii_uppercase().contains("AES");
@@ -1707,6 +1847,7 @@ fn validate_listing_volumes(
             path: rel,
             crc: raw.crc,
             encrypted,
+            crc_is_crc32: raw.crc_is_crc32,
         });
     }
 
@@ -1737,8 +1878,9 @@ fn load_checked(engine: &Engine, archive: &Path, secret: &Secret) -> Result<Chec
     validate_listing_volumes(listing, archive, secret, entry_volumes)
 }
 
+/// 本地可核对的 CRC32；LZH 的 16 位校验没有对应的 CRC32。
 fn expected_crc(item: &CheckedEntry) -> Option<u32> {
-    item.crc.or_else(|| (item.entry.size == 0).then_some(0))
+    item.expected_crc32()
 }
 
 /// Reads exactly `size` bytes, hashes them and writes them out.  EOF before the
@@ -1929,6 +2071,11 @@ fn extract_whole(
             if mentions_password(&diagnostic) || password_suspect {
                 return Err(password_failure_with(&error, archive, secret, &diagnostic));
             }
+            if let Some(failure) =
+                unsupported_lzh_method(&diagnostic, &items[0].entry.name, &items[0].entry.method)
+            {
+                return Err(failure);
+            }
             if diagnostic.is_empty() {
                 Err(error)
             } else {
@@ -1936,6 +2083,65 @@ fn extract_whole(
             }
         }
     }
+}
+
+/// 引擎明确报「Unsupported Method」时，把条目已记录的方法补进错误。
+///
+/// 7-Zip 的 LZH 解码器只实现部分方法，遇到其余方法（如 `-lh1-`、`-lz5-`）会在
+/// 解码前退出，stdout 为空，后续只看到「输出提前结束」。这里只在诊断明确写着
+/// `Unsupported Method` 时改写，错误里给出条目名与方法，绝不把 CRC/密码类失败
+/// 也解释成方法问题。
+fn unsupported_lzh_method(diagnostic: &str, name: &str, method: &str) -> Option<anyhow::Error> {
+    if !diagnostic
+        .to_ascii_lowercase()
+        .contains("unsupported method")
+    {
+        return None;
+    }
+    let method = if method.trim().is_empty() {
+        "未声明".to_string()
+    } else {
+        method.trim().to_string()
+    };
+    Some(anyhow!(
+        "随包 7z 引擎不支持条目 {name:?} 的压缩方法 {method}，已跳过且未写出任何数据"
+    ))
+}
+
+/// `7z t` 的整包诊断只写 `Unsupported Method : <条目名>`，没有方法串。
+///
+/// 这里在诊断明确报告方法不受支持时，按诊断里出现的条目名找回已记录的
+/// 方法；找不到对应条目就退回 `unsupported_lzh_method` 的原文案（方法记为
+/// 未声明），绝不把 CRC/密码类失败说成方法问题。
+fn unsupported_engine_method(diagnostic: &str, entries: &[CheckedEntry]) -> Option<anyhow::Error> {
+    if !diagnostic
+        .to_ascii_lowercase()
+        .contains("unsupported method")
+    {
+        return None;
+    }
+    // 诊断形如 `ERROR: Unsupported Method : hello.txt`；`diagnostics` 会把
+    // stderr 与 stdout 用 ` | ` 连起来，因此先按 ` | ` 与换行切开，再只取
+    // 「Unsupported Method」之后、第一个 ` : ` 之后的条目名。
+    let reported = diagnostic
+        .split(" | ")
+        .flat_map(str::lines)
+        .find_map(|line| {
+            let index = line.to_ascii_lowercase().find("unsupported method")?;
+            let rest = &line[index + "unsupported method".len()..];
+            let (_, name) = rest.split_once(" : ")?;
+            Some(name.trim().trim_end_matches('\r').to_string())
+        });
+    if let Some(name) = reported
+        && let Some(item) = entries
+            .iter()
+            .find(|item| item.listed_path == name || item.entry.name == name)
+    {
+        return unsupported_lzh_method(diagnostic, &item.entry.name, &item.entry.method);
+    }
+    Some(anyhow!(
+        "随包 7z 引擎不支持压缩包中某个条目的压缩方法（诊断: {diagnostic}），未写出任何数据"
+    ))
 }
 
 /// Streams one exact internal path with `x -so -r- -spd`.  Recursion and
@@ -2011,6 +2217,11 @@ fn stream_one(
                 if mentions_password(&diagnostic) || password_suspect {
                     return Err(password_failure(archive, secret, &diagnostic));
                 }
+                if let Some(failure) =
+                    unsupported_lzh_method(&diagnostic, &item.entry.name, &item.entry.method)
+                {
+                    return Err(failure);
+                }
                 bail!(
                     "7z 单文件流式提取失败（退出码 {:?}）: {}",
                     status.code(),
@@ -2026,6 +2237,13 @@ fn stream_one(
         Err(error) => {
             if mentions_password(&diagnostic) || password_suspect {
                 return Err(password_failure_with(&error, archive, secret, &diagnostic));
+            }
+            // 引擎不支持条目的压缩方法时会在解码前就退出，stdout 为空，
+            // `copy_exact` 报的「提前结束」只是表象；这里换成说明具体方法的错误。
+            if let Some(failure) =
+                unsupported_lzh_method(&diagnostic, &item.entry.name, &item.entry.method)
+            {
+                return Err(failure);
             }
             if diagnostic.is_empty() {
                 Err(error)
@@ -2095,6 +2313,20 @@ fn extract_into(
     if files.iter().all(|item| expected_crc(item).is_some()) {
         match extract_whole(engine, archive_abs, archive, &files, stage, secret) {
             Ok(()) => return Ok(()),
+            // 「整包顺序」优化只适用于全部条目都能解码的包；缺少解码器是可
+            // 确定的单条失败，逐项重试只会得到同一个错误，因此直接如实报告。
+            Err(whole_error)
+                if files.iter().any(|item| {
+                    unsupported_lzh_method(
+                        &format!("{whole_error:#}"),
+                        &item.entry.name,
+                        &item.entry.method,
+                    )
+                    .is_some()
+                }) =>
+            {
+                return Err(whole_error);
+            }
             Err(whole_error) => {
                 // The one-pass stream is only an optimisation: reset and use
                 // the exact-path path, which is correct even for solid RAR/7z.
@@ -2245,6 +2477,11 @@ pub(crate) fn test_pw(archive: &Path, password: Option<&str>) -> Result<()> {
         let detail = diagnostics(&stdout, &stderr);
         if password_signal(&detail, &secret) || password_suspect {
             return Err(password_failure(archive, &secret, &detail));
+        }
+        // 引擎不支持某个条目的压缩方法时，诊断里只有方法名和条目名；补上
+        // 已记录的方法串，避免用户只看到一句 `Unsupported Method`。
+        if let Some(failure) = unsupported_engine_method(&detail, &checked.entries) {
+            return Err(failure);
         }
         bail!(
             "7z t 校验 {} 失败（{} 卷，退出码 {:?}）: {}",
@@ -3483,6 +3720,7 @@ Device Minor =
             ("a.iso", "Iso"),
             ("a.udf", "Udf"),
             ("a.zip", "Zip"),
+            ("a.lzh", "Lzh"),
         ] {
             let text = format!(
                 "--\nPath = {name}\nType = {archive_type}\nPhysical Size = 2048\n\n----------\nPath = dir\\a.txt\nFolder = -\nSize = 1\nCRC = 00000000\n\n"
@@ -3494,10 +3732,117 @@ Device Minor =
         }
     }
 
+    /// 照着 7-Zip 26.06 对 `-lh0-` 归档的 `l -slt` 实际输出写成：LZH 条目带
+    /// `Host OS = MS-DOS` 和 `Method = -lh0-`，目录没有 `Method`。
+    #[test]
+    fn lzh_listing_keeps_the_method_and_host_os_fields() {
+        let text = "--\nPath = C:\\a.lzh\nType = Lzh\nPhysical Size = 61\nMethod = -lh0-\n\
+                    \n----------\nPath = a.txt\nSize = 5\nPacked Size = 5\nHost OS = MS-DOS\n\
+                    Method = -lh0-\nCRC = 000034D2\n\n";
+        let parsed = listing(text).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].method, "-lh0-");
+
+        let checked =
+            validate_listing(parsed, Path::new("a.lzh"), &no_password()).expect("LZH 列表应被接受");
+        assert_eq!(checked.entries[0].entry.name, "a.txt");
+        assert_eq!(checked.entries[0].entry.size, 5);
+        assert_eq!(checked.entries[0].entry.method, "-lh0-");
+        // LZH 的 CRC 是 16 位 CRC-16，7-Zip 补零成 8 位打印；不能拿它当 CRC32
+        // 比对，否则每个 LZH 条目都会被误报为「校验失败」。
+        assert_eq!(checked.entries[0].crc, Some(0x34D2));
+        assert_eq!(expected_crc(&checked.entries[0]), None);
+
+        // 同一份列表把类型换成 7z 后，CRC 就是真正的 CRC32，必须参与本地校验。
+        let seven = text.replace("Type = Lzh", "Type = 7z");
+        let checked_seven =
+            validate_listing(listing(&seven).unwrap(), Path::new("a.7z"), &no_password()).unwrap();
+        assert_eq!(expected_crc(&checked_seven.entries[0]), Some(0x34D2));
+    }
+
+    /// 头部 `ERRORS:` 块：带原因拒绝，绝不把上半截列表当成完整归档。
+    #[test]
+    fn header_error_block_is_rejected_with_its_reason() {
+        let text = "--\nPath = C:\\t.lzh\nType = Lzh\nERRORS:\nUnexpected end of archive\n\
+                    Physical Size = 51\n\n----------\nPath = a.txt\nSize = 5\nCRC = 000034D2\n\n";
+        let error = listing(text).unwrap_err().to_string();
+        assert!(error.contains("ERRORS"), "错误缺少标记: {error}");
+        assert!(
+            error.contains("Unexpected end of archive"),
+            "错误缺少原因: {error}"
+        );
+        assert!(!error.contains("格式有歧义"), "不应报解析歧义: {error}");
+    }
+
+    /// 头部 `WARNINGS:` 块（例如归档末尾多出字节）只是提示：7z 仍正常列出，
+    /// 这里也必须照常返回条目，不能拒绝。
+    #[test]
+    fn header_warning_block_keeps_the_listing() {
+        let text = "--\nPath = C:\\t.7z\nType = 7z\nWARNINGS:\nThere are data after the end of archive\n\
+                    Physical Size = 173\nTail Size = 8\nSolid = -\nBlocks = 1\n\n----------\n\
+                    Path = a.txt\nSize = 5\nCRC = 000034D2\nMethod = LZMA2:6k\n\n\
+                    \nWarnings: 1\n";
+        let parsed = listing(text).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].size, 5);
+    }
+
+    #[test]
+    fn engine_unsupported_engine_method_recovers_the_method_from_the_listing() {
+        let text = "--\nPath = C:\\a.lzh\nType = Lzh\nPhysical Size = 58\n\n----------\n\
+                    Path = hello.txt\nSize = 5\nMethod = -lz5-\nCRC = 000034D2\n\n";
+        let checked = checked(text).expect("列表应被接受");
+        assert_eq!(checked.entries[0].entry.method, "-lz5-");
+
+        let detail = "ERROR: Unsupported Method : hello.txt";
+        let error = unsupported_engine_method(detail, &checked.entries).expect("必须命中");
+        let message = format!("{error:#}");
+        assert!(message.contains("hello.txt"), "缺少条目名: {message}");
+        assert!(message.contains("-lz5-"), "缺少方法串: {message}");
+
+        // 诊断里没有条目名时仍然明确说明是方法问题，并用回退文案。
+        let unnamed = unsupported_engine_method("ERROR: Unsupported Method", &checked.entries)
+            .expect("仍应命中");
+        assert!(format!("{unnamed:#}").contains("不支持"));
+
+        // 非方法类诊断不命中。
+        assert!(
+            unsupported_engine_method("ERROR: CRC Failed : hello.txt", &checked.entries).is_none()
+        );
+    }
+
+    #[test]
+    fn engine_unsupported_lzh_method_names_the_entry_and_method() {
+        let error = unsupported_lzh_method("ERROR: Unsupported Method : -lh1-", "a.txt", "-lh1-")
+            .expect("Unsupported Method 必须命中");
+        let text = format!("{error:#}");
+        assert!(text.contains("a.txt"), "错误缺少条目名: {text}");
+        assert!(text.contains("-lh1-"), "错误缺少方法: {text}");
+        assert!(text.contains("未写出任何数据"), "错误缺少落盘说明: {text}");
+
+        // 方法未声明时也给出明确文字，而不是空字符串。
+        let empty = unsupported_lzh_method("unsupported method", "b.txt", "  ").unwrap();
+        assert!(format!("{empty:#}").contains("未声明"));
+
+        // CRC、密码、数据错误绝不能被解释成方法问题。
+        for other in [
+            "ERROR: CRC Failed in a.txt",
+            "ERROR: Data Error in encrypted file. Wrong password",
+            "ERROR: Data Error : a.txt",
+        ] {
+            assert!(
+                unsupported_lzh_method(other, "a.txt", "-lh5-").is_none(),
+                "{other:?} 不应被当作方法问题"
+            );
+        }
+    }
+
     #[test]
     fn empty_formats_without_blocks_are_listed_without_a_separator() {
-        // tar/cab/iso/udf 的头里没有 Blocks，空压缩包不会打印 ----------
-        for archive_type in ["tar", "Cab", "Iso", "Udf"] {
+        // cab/iso/udf 的头里没有 Blocks，空压缩包不会打印 ----------
+        // tar 不在此列：7z 对空 TAR 与"垃圾数据"的输出一模一样，必须按字节
+        // 校验结构后再决定，见下面的 `empty_tar_without_blocks_needs_bytes`。
+        for archive_type in ["Cab", "Iso", "Udf", "Lzh"] {
             let text = format!("--\nPath = e\nType = {archive_type}\nPhysical Size = 10240\n");
             let parsed = listing(&text).unwrap();
             assert!(parsed.entries.is_empty(), "空 {archive_type} 应无条目");
@@ -3510,6 +3855,31 @@ Device Minor =
         // 没有 Blocks 的未知类型也不会被当成空压缩包
         let unknown = "--\nPath = e.zip\nType = Zip\n";
         assert!(listing(unknown).is_err());
+    }
+
+    #[test]
+    fn empty_tar_without_blocks_is_verified_against_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let text_for = |name: &str| {
+            format!("--\nPath = {name}\nType = tar\nPhysical Size = 10240\n\n----------\n")
+        };
+
+        // 真正的空 TAR：一个全零终止块。7z 打印的和垃圾数据一模一样，
+        // 但按字节核对后应当接受。
+        let empty = dir.path().join("empty.tar");
+        std::fs::write(&empty, vec![0_u8; 1024]).unwrap();
+        let text = text_for("empty.tar");
+        let parsed = parse_listing(Cursor::new(text.as_bytes()), &empty).unwrap();
+        assert!(parsed.entries.is_empty());
+
+        // 全是垃圾字节：同为"空包"输出，必须按结构拒绝，而不是放行。
+        let garbage = dir.path().join("garbage.tar");
+        std::fs::write(&garbage, vec![b'A'; 4096]).unwrap();
+        let text = text_for("garbage.tar");
+        let error = parse_listing(Cursor::new(text.as_bytes()), &garbage).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("结构校验失败"), "{message}");
+        assert!(message.contains("校验和"), "{message}");
     }
 
     // ---- RAR 4/5 连续分卷 ----

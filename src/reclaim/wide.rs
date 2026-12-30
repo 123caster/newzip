@@ -349,7 +349,7 @@ fn parse_zip64<T: Read + Seek>(
     // 静默丢掉多出来的字节等于放弃校验，因此必须整体拒绝。
     if record_size != ZIP64_EOCD_BODY {
         bail!(
-            "Zip64 EOCD 记录体长度为 {record_size}，只支持明确的 {ZIP64_EOCD_BODY} 字节记录体，拒绝更长的扩展记录"
+            "Zip64 EOCD 记录体长度为 {record_size}，只支持明确的 {ZIP64_EOCD_BODY} 字节记录体，拒绝更长的扩展记录；扩展 Zip64 结束记录不支持省空间解压，请改用普通解压（普通解压不会删除原包）"
         );
     }
     let record_end = record_pos
@@ -1516,6 +1516,8 @@ mod tests {
         let text = format!("{error:#}");
         assert!(text.contains("44"), "{text}");
         assert!(text.contains("扩展"), "{text}");
+        assert!(text.contains("普通解压"), "必须建议改用普通解压：{text}");
+        assert!(text.contains("不会删除原包"), "{text}");
     }
 
     /// EOCD 的 0xFFFF 磁盘号只允许由定位记录与 Zip64 记录核对出实际末卷。

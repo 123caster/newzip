@@ -40,18 +40,21 @@ const MSG_NO_LOCAL_PATH: &str = "无法获取本地路径，请从资源管理�
 ///
 /// `jar` / `apk` / `war` 是 ZIP 容器；`001` 交给后续读取逻辑按内容识别。
 /// `.tar.gz`、`.tar.bz2`、`.tar.xz` 分别按末段 `gz` / `bz2` / `xz` 识别。
+/// 支持的读取格式扩展名（不含点）。
+///
+/// `jar` / `apk` / `war` 是 ZIP 容器；`zipx` 同样按 ZIP 读取，条目方法缺少
+/// 解码器时由库报出具体方法；`lzh` / `lha` 交给随包引擎只读；`001` 交给后续
+/// 读取逻辑按内容识别。`.tar.gz`、`.tar.bz2`、`.tar.xz` 分别按末段识别。
 const SUPPORTED_ARCHIVES: &[&str] = &[
-    "zip", "7z", "rar", "tar", "gz", "gzip", "tgz", "bz2", "bzip2", "tbz", "tbz2", "xz", "txz",
-    "001", "cab", "iso", "udf", "jar", "apk", "war",
+    "zip", "zipx", "7z", "rar", "tar", "gz", "gzip", "tgz", "bz2", "bzip2", "tbz", "tbz2", "xz",
+    "txz", "001", "cab", "iso", "udf", "jar", "apk", "war", "lzh", "lha", "dmg", "pkg",
 ];
 
 /// 已确认不支持、但足够常见、值得明确提示的归档扩展名（均不含点）。
-const UNSUPPORTED_ARCHIVES: &[&str] = &[
-    "zst", "lz", "lzma", "arj", "lzh", "ace", "zipx", "deb", "rpm", "dmg", "cpio",
-];
+const UNSUPPORTED_ARCHIVES: &[&str] = &["zst", "lz", "lzma", "arj", "ace", "deb", "rpm", "cpio"];
 
 /// 错误提示中的支持范围；保持与 [`SUPPORTED_ARCHIVES`] 的前几项一致。
-const SUPPORTED_LABEL: &str = "ZIP、7Z、RAR、TAR、GZ、BZ2、XZ、CAB、ISO 等";
+const SUPPORTED_LABEL: &str = "ZIP、7Z、RAR、TAR、GZ、BZ2、XZ、CAB、ISO、LZH、DMG、PKG 等";
 
 /// RAR 4.x 与 5.x 文件头签名，仅用于区分“带 RAR 头但预检无法确认”的专用后缀。
 const RAR4_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x00";
@@ -927,7 +930,7 @@ mod tests {
         for name in [
             "a.zip", "b.ZIP", "c.7z", "d.7Z", "e.rar", "f.RaR", "g.tar", "h.tar.gz", "i.gzip",
             "j.TGZ", "k.bz2", "l.BZIP2", "m.tbz", "n.tbz2", "o.xz", "p.txz", "q.001", "r.cab",
-            "s.ISO", "t.udf", "u.jar", "v.APK", "w.war",
+            "s.ISO", "t.udf", "u.jar", "v.APK", "w.war", "x.zipx", "y.LZH", "z.lha",
         ] {
             assert!(
                 is_archive(&scratch.file(name)),
@@ -978,6 +981,11 @@ mod tests {
             "archive.jar",
             "archive.apk",
             "archive.war",
+            "archive.zipx",
+            "archive.lzh",
+            "archive.lha",
+            "archive.dmg",
+            "archive.PKG",
         ] {
             let path = scratch.file(name);
             assert_eq!(
@@ -1001,7 +1009,7 @@ mod tests {
     #[test]
     fn unsupported_archive_is_clearly_rejected() {
         let scratch = Scratch::new();
-        for name in ["a.ace", "b.ZIPX", "c.zst", "d.lzma"] {
+        for name in ["a.ace", "c.zst", "d.lzma", "e.arj", "f.cpio"] {
             let path = scratch.file(name);
             let reason = reject_reason(classify(std::slice::from_ref(&path), false));
             assert!(reason.contains("不支持"), "{name}: {reason}");
@@ -1219,7 +1227,6 @@ mod tests {
         let output = run_frame(&ctx, vec![hovered(&path)]);
         assert!(has_text(&output, "无法接收此文件"));
         assert!(has_text(&output, "仅支持 ZIP、7Z、RAR"));
-        assert!(has_text(&output, ".ACE"));
     }
 
     #[test]

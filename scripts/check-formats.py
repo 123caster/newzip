@@ -7,7 +7,7 @@
 --rar-dir 与 --split-zip-dir 只以只读方式引用外部样本。
 
 0.7.0 覆盖 ZIP/JAR（STORED、DEFLATED、BZIP2、LZMA）、TAR、
-TGZ（还原单个 tar）、GZ、BZ2、XZ、普通 7Z、文件头加密 7Z、
+TGZ（一步解压内层 TAR 条目）、GZ、BZ2、XZ、普通 7Z、文件头加密 7Z、
 .7z.001 分卷读取与 Bandizip ZIP 跨卷。前几版把这些格式记为“预期
 拒绝”；现在改为实际执行 list/test/extract/read，并按 SHA-256 与独立
 结果比对，同时保留旧的拒绝断言：错误密码、截断流和异常分卷仍必须
@@ -1302,7 +1302,6 @@ def add_fixture_rows(
     work: Path,
 ) -> None:
     engine = locate_seven_zip(exe)
-    tar_bytes = require_fixture(paths, "tar").read_bytes()
 
     specs: list[tuple[str, str, bool, int | None, bool, bool, str]] = [
         # key, 中文标签, 是否受支持, ZIP 方法（None 表示非 ZIP）, 是否比对 list, 是否比对数据, 复核说明
@@ -1362,12 +1361,12 @@ def add_fixture_rows(
         ),
         (
             "tgz",
-            "TGZ（sample.tgz，还原单个 tar）",
+            "TGZ（sample.tgz，一步解压内层 TAR 条目）",
             True,
             None,
             True,
             True,
-            "TAR.GZ 单流；数据为完整 TAR；解出 sample.tar",
+            "TAR.GZ 一步解压；内层 TAR 条目由 Python tarfile 独立校验；4 文件哈希一致",
         ),
         (
             "gz",
@@ -1428,9 +1427,28 @@ def add_fixture_rows(
                 read_expected=expected_files,
                 list_files_only=True,
             )
-        elif key in ("tgz", "gz", "bz2", "xz"):
-            payload = tar_bytes if key == "tgz" else SINGLE_PAYLOAD
-            name = path.stem + (".tar" if key == "tgz" else "")
+        elif key == "tgz":
+            # TGZ 一步解压：内层是有效 TAR 时，NewZip 直接列举/释放内层条目，
+            # 不再还原出中间 sample.tar（见 verification/TGZ一步解压-2026-12-29.md）。
+            expected_files = dict(SAMPLE_FILES)
+            tar_dirs = expected_parent_dirs(expected_files)
+            exercise_archive(
+                exe,
+                path,
+                row,
+                work=work,
+                slug=f"fixture-{key}",
+                list_expected=expected_list(
+                    expected_files, include_directories=True
+                ),
+                files_expected=expected_files,
+                dirs_expected=tar_dirs,
+                read_expected=expected_files,
+                list_files_only=True,
+            )
+        elif key in ("gz", "bz2", "xz"):
+            payload = SINGLE_PAYLOAD
+            name = path.stem
             expected_stream = {name: payload}
             exercise_archive(
                 exe,
