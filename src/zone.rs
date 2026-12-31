@@ -72,6 +72,13 @@ pub fn write_zone(path: &Path, marker: &[u8]) -> bool {
     file.write_all(marker).is_ok() && file.flush().is_ok()
 }
 
+/// Apply an already captured source marker to a known set of output files.
+/// This is used when the source archive is intentionally removed after a
+/// successful operation, so the marker must be captured before that removal.
+pub fn propagate_zone_marker(marker: &[u8], files: &[PathBuf]) -> usize {
+    files.iter().filter(|path| write_zone(path, marker)).count()
+}
+
 /// 解压完成后把源包（或首卷）的来源标记传播到 `dest` 目录下所有常规文件。
 ///
 /// 返回 `(已写入文件数, 是否被跳过)`：源包没有标记或目录过大时不遍历。

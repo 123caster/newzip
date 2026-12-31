@@ -277,6 +277,7 @@ fn run_volumes_core(
 
     let mut source = source::Source::open(archive, approved)
         .with_context(|| format!("打开并锁定压缩包 {} 的卷组失败", archive.display()))?;
+    let source_zone = crate::zone::zone_of(archive);
     let source_len = source.len();
     let source_id = source.id();
     let binding = source.binding();
@@ -325,6 +326,15 @@ fn run_volumes_core(
     })?;
     if ntfs::identity(&manifest_lock)? != manifest_id {
         bail!("专属清单在任务期间被替换，拒绝删除任何文件");
+    }
+
+    if let Some(marker) = source_zone.as_deref() {
+        let outputs: Vec<PathBuf> = plan
+            .files
+            .iter()
+            .map(|file| dest.join(&file.path))
+            .collect();
+        crate::zone::propagate_zone_marker(marker, &outputs);
     }
 
     // Release our archive view before asking NTFS to dispose the source.
