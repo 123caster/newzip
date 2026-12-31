@@ -1002,7 +1002,16 @@ mod tests {
         assert!(session.running());
         assert!(session.inspect_running());
         assert!(session.review.as_ref().is_some_and(|r| r.changed));
-        let _ = session.poll();
+        // 等待受控编辑器退出后再让临时目录离开作用域，避免子进程
+        // 在 TempDir 清理后才打开文件，向测试输出无关的路径错误。
+        for _ in 0..50 {
+            if !session.running() {
+                break;
+            }
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!session.running(), "受控编辑器应在测试结束前退出");
     }
 
     /// 编译一个项目自有的受控「编辑器」样本：把临时文件路径作为唯一参数，
