@@ -1053,8 +1053,18 @@ mod imp {
         let name = wide(path);
         let mut handle: Hkey = ptr::null_mut();
         // SAFETY: name 以 NUL 结尾；handle 是本次调用有效的输出指针。
-        let status =
-            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, KEY_READ, &mut handle) };
+        // Uninstall needs to delete values from the key it inspected. Opening
+        // with read-only access makes RegDeleteValueW fail with ERROR_ACCESS_DENIED
+        // even though the key belongs to the current user.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                name.as_ptr(),
+                0,
+                KEY_READ | KEY_WRITE,
+                &mut handle,
+            )
+        };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
