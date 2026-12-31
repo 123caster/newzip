@@ -578,6 +578,11 @@ fn show_pending(app: &mut App, ctx: &egui::Context) {
                     .size(13.0)
                     .color(MUTED),
                 );
+                ui.label(
+                    RichText::new("取消 UAC 会保留当前窗口，不会执行压缩、解压或系统修改。")
+                        .size(12.0)
+                        .color(MUTED),
+                );
                 ui.add_space(10.0);
                 if ui.add(primary_button("确认以管理员身份打开")).clicked() {
                     admin = true;

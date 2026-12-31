@@ -1187,6 +1187,14 @@ mod imp {
         Err(format!(r"无法删除注册表键 HKCU\{path}（错误 {status}）"))
     }
 
+    pub(super) fn expected_command_key(key: &str) -> String {
+        if key == r"Software\Classes\NewZip.NewZip" {
+            format!(r"{key}\shell\open\command")
+        } else {
+            format!(r"{key}\command")
+        }
+    }
+
     pub(super) fn install() -> Result<(), String> {
         // 全量登记等价于「全部扩展名 + 菜单 + 图标」；预设菜单由设置中心另行传入，
         // 这里传空列表，顺带清掉本安装遗留、但已不再使用的预设项。
@@ -1386,7 +1394,11 @@ mod imp {
                 } => {
                     if let Some(expected) = expect_command {
                         // 只有该键的 command 仍指向本安装时才删除；无法确认就保持原样。
-                        match read_string(&format!(r"{key}\command"), None)? {
+                        // ProgID 的打开命令位于 shell\open\command，其他右键 verb
+                        // 才直接使用 verb\command。旧实现对 ProgID 读取了不存在的
+                        // 顶层 command，导致移动便携目录后旧注册无法被注销。
+                        let command_key = expected_command_key(&key);
+                        match read_string(&command_key, None)? {
                             Some(current) if current.eq_ignore_ascii_case(&expected) => {}
                             _ => continue,
                         }
@@ -1564,6 +1576,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::PROGID;
+    use super::imp;
     use super::plan::{
         self, Action, CAPABILITIES_KEY, REGISTERED_APPLICATIONS_KEY, append_command_line,
         command_line, encode_hdrop, extract_command_line, extract_here_command_line,
@@ -2125,6 +2138,18 @@ mod tests {
                 "{key} 未清理预设命令"
             );
         }
+    }
+
+    #[test]
+    fn progid_uninstall_checks_open_command_subkey() {
+        assert_eq!(
+            imp::expected_command_key(r"Software\Classes\NewZip.NewZip"),
+            r"Software\Classes\NewZip.NewZip\shell\open\command"
+        );
+        assert_eq!(
+            imp::expected_command_key(r"Software\Classes\*\shell\NewZip.Pack"),
+            r"Software\Classes\*\shell\NewZip.Pack\command"
+        );
     }
 
     /// 只注册选中扩展名：白名单之外一律拒绝，空列表拒绝，输出保序去重。

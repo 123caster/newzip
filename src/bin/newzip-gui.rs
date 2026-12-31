@@ -1284,6 +1284,9 @@ impl App {
             if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N) {
                 actions.push("new_window");
             }
+            if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::A) {
+                actions.push("admin");
+            }
             if input.consume_key(Modifiers::COMMAND, Key::O) {
                 actions.push("open");
             }

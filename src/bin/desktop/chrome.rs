@@ -372,7 +372,14 @@ fn file_body(ui: &mut Ui, state: &State<'_>, action: &mut Option<String>) {
     action_item(ui, ready, "新建 7Z 文件夹…", None, action, "pack_7z_dir");
     action_item(ui, ready, "其他格式压缩…", None, action, "advanced");
     action_item(ui, ready, "新建窗口", None, action, "new_window");
-    action_item(ui, ready, "以管理员身份打开新窗口…", None, action, "admin");
+    action_item(
+        ui,
+        ready,
+        "以管理员身份打开新窗口…",
+        Some("Ctrl+Shift+A"),
+        action,
+        "admin",
+    );
     action_item(ui, loaded, "复制压缩包另存…", None, action, "save_as");
     // 另存为 ZIP：把 RAR/7Z/TAR 等只读容器转换为新 ZIP；普通 ZIP 由 actions 拒绝。
     action_item(ui, loaded, "另存为 ZIP…", None, action, "convert");

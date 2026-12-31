@@ -1819,6 +1819,14 @@ fn render_association(
                 state.pending = Some(Pending::Uninstall);
             }
         });
+        ui.label(
+            egui::RichText::new(
+                "注册文件关联会在当前用户下加入右键菜单和“打开方式”候选，不会改变默认应用。\n\
+                 注销文件关联只删除本程序确认写入、且仍指向当前 NewZip 的注册项。",
+            )
+            .size(12.0)
+            .color(egui::Color32::from_gray(120)),
+        );
     }
     let pending = state.pending;
     match pending {
