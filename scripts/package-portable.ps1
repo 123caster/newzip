@@ -1,13 +1,14 @@
 param(
-    [string]$Version = "0.9.0",
-    [string]$Tag = "preview6-20261231",
+    [string]$Version = "0.9.1",
+    [string]$Tag = "",
     [string]$OutputDirectory = "artifacts\releases"
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $release = Join-Path $root "target\release"
-$name = "NewZip-$Version-$Tag-windows-x64"
+$releaseLabel = if ([string]::IsNullOrWhiteSpace($Tag)) { $Version } else { "$Version-$Tag" }
+$name = "NewZip-$releaseLabel-windows-x64"
 $stage = Join-Path $root ".work\package-$name"
 $output = Join-Path $root $OutputDirectory
 $zip = Join-Path $output "$name.zip"
@@ -59,3 +60,4 @@ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 
 Write-Output "便携包：$zip"
 Write-Output "SHA-256：$hash"
+

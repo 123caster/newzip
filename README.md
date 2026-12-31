@@ -1,4 +1,4 @@
-# NewZip 0.9.0 使用说明
+# NewZip 0.9.1 使用说明
 
 Windows x64 便携版。解开整个发布包，双击 **newzip-gui.exe**。其余 EXE、7z.dll 和许可说明请保留在原位置。无需安装 Bandizip。
 
@@ -10,9 +10,9 @@ Windows x64 便携版。解开整个发布包，双击 **newzip-gui.exe**。其�
 
 打包好的便携版放在仓库的 `artifacts/releases/`（该目录不纳入版本库）：
 
-- `NewZip-0.9.0-preview4-20261225-windows-x64.zip` —— 便携包，解开即可双击 `newzip-gui.exe`；
-- `NewZip-0.9.0-preview4-20261225-marker-kit.zip` —— 自解压包「不执行包内内容」的人工取证套件，用法见包内 `README.md`；
-- `NewZip-0.9.0-preview4-20261225-SHA256.txt` —— 上面两个包的逐文件校验清单。
+- `NewZip-0.9.1-windows-x64.zip` —— 便携包，解开即可双击 `newzip-gui.exe`；
+- `NewZip-0.9.1-marker-kit.zip` —— 自解压包「不执行包内内容」的人工取证套件，用法见包内 `README.md`；
+- `NewZip-0.9.1-SHA256.txt` —— 上面两个包的逐文件校验清单。
 
 便携包只含程序与文档，不含源码，所以本文与 `docs/` 里指向 `src/`、`tests/`、`scripts/` 的链接在包内点不开；指向 `docs/`、`verification/`、`vendor/` 的链接都能打开。
 
@@ -26,7 +26,7 @@ Copy-Item -LiteralPath .\vendor\7zip\7z.exe,.\vendor\7zip\7z.dll -Destination .\
 .\target\release\newzip-gui.exe
 ```
 
-命令行程序是 `target/release/newzip.exe`。构建时同时生成自解压前缀和游戏助手。仓库包含 [7-Zip 许可](vendor/7zip/License.txt)和[引擎说明](vendor/7zip/readme.txt)。开发环境和测试方法见[开发指南](docs/开发指南.md)，已验证的功能和限制见[版本说明](docs/NewZip-0.9.0.md)。
+命令行程序是 `target/release/newzip.exe`。构建时同时生成自解压前缀和游戏助手。仓库包含 [7-Zip 许可](vendor/7zip/License.txt)和[引擎说明](vendor/7zip/readme.txt)。开发环境和测试方法见[开发指南](docs/开发指南.md)，已验证的功能和限制见[版本说明](docs/NewZip-0.9.1.md)。
 
 ## 智能解压和 ZIP 并行解压
 
@@ -135,3 +135,4 @@ newzip extract game.zip game-output --schedule auto --jobs 4 --stats
 | 图片和游戏 | 双击图片按当前列表切换。仅对明确可信的游戏 EXE 确认运行。实验性按需运行依赖可选的 Windows ProjFS，失败时询问是否完整解压。退出后保留存档和设置。大型商业游戏兼容性须逐款验证 |
 
 **与 Bandizip 6.29 的差距** 仍包括部分格式和分卷变体、批量解压逐文件处理冲突，以及**主题**。外部编辑器回写已实现（限普通 ZIP 的单个条目，需手动指定编辑器程序，不走系统关联），视图偏好已随设置持久化。分卷合并读入临时目录用系统默认位置，合并前无空间预检，合并期间不可取消。资源管理器集成和原生拖放仍需在实际桌面上完整验收。损坏 ZIP 修复与 AMSI 扫描已实现（见「工具」一节），像素级界面验收未做。
+

@@ -1,6 +1,6 @@
 [package]
 name = "newzip"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 default-run = "newzip"
 
@@ -56,3 +56,4 @@ name = "newzip-game"
 path = "src/bin/newzip-game.rs"
 required-features = ["game"]
 test = false
+

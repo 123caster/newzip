@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "newzip"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "bzip2",
@@ -5004,3 +5004,4 @@ dependencies = [
  "syn 3.0.10",
  "winnow 1.0.5",
 ]
+
