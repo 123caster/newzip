@@ -136,6 +136,10 @@ pub fn repair_zip(
     fs::rename(&*tmp_path, output).inspect_err(|_| {
         let _ = fs::remove_file(&*tmp_path);
     })?;
+    // Preserve the source archive's download-origin marker on the repaired
+    // archive itself. This keeps Windows SmartScreen/Explorer warnings from
+    // disappearing when a damaged downloaded ZIP is rebuilt.
+    crate::zone::propagate_zone_files(archive, std::slice::from_ref(&output.to_path_buf()));
     std::mem::forget(tmp_path);
     Ok(report)
 }
